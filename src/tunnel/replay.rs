@@ -108,6 +108,20 @@ impl TunnelReplayRequest {
         &self.input.request_id
     }
 
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.input.body.len()
+            + self.input.request_id.len()
+            + self.input.url.as_str().len()
+            + self.input.method.as_str().len()
+            + self.original_response_sha256.len()
+            + self
+                .input
+                .headers
+                .iter()
+                .map(|(k, v)| k.len() + v.len())
+                .sum::<usize>()
+    }
+
     pub(crate) fn body_size(&self) -> u64 {
         self.input.body.len() as u64
     }

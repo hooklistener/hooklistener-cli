@@ -1,5 +1,5 @@
 ---
-source: src/main.rs
+source: src/tests.rs
 expression: "render_help_snapshot(&[\"endpoint\", \"list\"])"
 ---
 List debug endpoints for an organization
@@ -7,11 +7,12 @@ List debug endpoints for an organization
 Usage: hooklistener endpoint list [OPTIONS]
 
 Options:
+      --ids           Print one endpoint ID per line. Omit --json
   -o, --org <ORG_ID>  Organization ID (overrides the configured default)
   -h, --help          Print help
 
 Global options:
-      --json               Output supported command responses or event streams as JSON
+      --json               Emit one JSON document, or one JSON object per line for live streams
       --color <COLOR>      Styling policy for human output [default: auto] [possible values: auto,
                            always, never]
       --yes                Confirm destructive commands without an interactive prompt

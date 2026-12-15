@@ -18,8 +18,9 @@ use crate::receipts::*;
 use crate::render::*;
 use crate::tui::*;
 use crate::tunnel::TunnelEvent;
+use anyhow::anyhow;
 use chrono::{Duration as ChronoDuration, Utc};
-use clap::ValueEnum;
+use clap::{CommandFactory, ValueEnum};
 use std::path::PathBuf;
 use tokio::sync::watch;
 
@@ -155,7 +156,7 @@ fn monitor_output_neutralizes_status_controls_and_truncates_unicode_safely() {
     assert!(!styled.contains('\n'));
     assert!(!styled.contains("\u{1b}]52"));
     assert!(styled.contains(r"pending\n[OK]\u{1b}]52;c;x\u{7}"));
-    assert_eq!(truncate_terminal_inline("東京 webhook", 4), "東京 …");
+    assert_eq!(truncate_terminal_inline("東京 webhook", 4), "東…k");
     assert_eq!(
         truncate_terminal_inline("\u{1b}]52;c;x\u{7}", 64),
         r"\u{1b}]52;c;x\u{7}"
@@ -1205,7 +1206,7 @@ fn org_flag_accepts_short_o_on_every_command() {
     assert!(matches!(
         cli.command,
         Some(Commands::Endpoint {
-            action: EndpointAction::List { ref org },
+            action: EndpointAction::List { ref org, .. },
         }) if org.as_deref() == Some("org_1")
     ));
 
@@ -3236,7 +3237,7 @@ fn cases_run_clap_shape_matches_expected_command() {
 #[test]
 fn command_output_monitor_table_snapshot() {
     let output = render_table(
-        &["ID", "Status", "Method", "Int", "URL", "Name"],
+        &["ID", "Status", "Method", "Every", "URL", "Name"],
         [[
             "mon_123",
             monitor_status_label(Some("up")),
@@ -3540,7 +3541,9 @@ fn require_organization_uses_cli_value() {
 
 #[test]
 fn require_organization_errors_when_missing() {
-    let config = make_config(None);
+    let mut config = make_config(None);
+    config.access_token = Some("fixture".into());
+    config.token_expires_at = Some(Utc::now() + ChronoDuration::hours(1));
     let err = require_organization(None, &config).unwrap_err();
     assert!(
         err.to_string().contains("No organization selected"),
@@ -3552,6 +3555,8 @@ fn require_organization_errors_when_missing() {
 #[tokio::test]
 async fn ensure_valid_token_returns_error_when_expired() {
     let mut config = make_config(Some("org-config"));
+    config.access_token = Some("expired".into());
+    config.token_expires_at = Some(Utc::now() - ChronoDuration::hours(1));
     let err = ensure_valid_token(&mut config).await.unwrap_err();
     assert!(
         err.to_string().contains("Session expired"),
@@ -3570,13 +3575,13 @@ async fn ensure_valid_token_prefers_environment_token() {
 }
 
 #[tokio::test]
-async fn ensure_valid_token_without_environment_token_uses_saved_login() {
+async fn fresh_home_reports_missing_credentials() {
     let mut config = make_config(Some("org-config"));
     let err = ensure_valid_token_with(&mut config, None)
         .await
         .unwrap_err();
     assert!(
-        err.to_string().contains("Session expired"),
+        err.to_string().contains("No saved login"),
         "unexpected error: {}",
         err
     );
@@ -3587,17 +3592,60 @@ fn resolve_org_from_prefers_cli_then_environment_then_config() {
     let config = make_config(Some("org-config"));
     let env = || Some("org-env".to_string());
     assert_eq!(
-        resolve_org_from(Some("org-cli".to_string()), env(), &config).as_deref(),
+        resolve_org_from(Some("org-cli".to_string()), env(), &config)
+            .id
+            .as_deref(),
         Some("org-cli")
     );
     assert_eq!(
-        resolve_org_from(None, env(), &config).as_deref(),
+        resolve_org_from(None, env(), &config).id.as_deref(),
         Some("org-env")
     );
     assert_eq!(
-        resolve_org_from(None, None, &config).as_deref(),
+        resolve_org_from(None, None, &config).id.as_deref(),
         Some("org-config")
     );
+}
+
+#[test]
+fn forward_preview_round_trips_destination_method_and_scope() {
+    let target = "https://example.test/handle?shop=Ali's&region=eu";
+    let request: api::DebugRequestDetail =
+        serde_json::from_value(serde_json::json!({"id":"req-1","method":"POST"})).unwrap();
+    for method in [Some("PATCH"), None] {
+        let receipt =
+            forward_request_preview_receipt("org-abc", "ep-1", "req-1", target, method, &request);
+        let args: Vec<String> =
+            serde_json::from_value(receipt["next_action_argv"].clone()).unwrap();
+        let cli = Cli::try_parse_from(&args).unwrap();
+        let Some(Commands::Endpoint {
+            action:
+                EndpointAction::ForwardRequest {
+                    endpoint_id,
+                    request_id,
+                    org,
+                    method: parsed,
+                    target_url,
+                    dry_run,
+                },
+        }) = cli.command
+        else {
+            panic!("next action did not parse as forward-request")
+        };
+        assert_eq!(org.as_deref(), Some("org-abc"));
+        assert_eq!(endpoint_id, "ep-1");
+        assert_eq!(request_id, "req-1");
+        assert_eq!(target_url, target);
+        assert!(!dry_run);
+        assert_eq!(parsed.map(HttpMethod::as_uppercase), method);
+        assert_eq!(receipt["method"], method.unwrap_or("POST"));
+        assert!(
+            receipt["next_action"]
+                .as_str()
+                .unwrap()
+                .contains(&shell_quote(target))
+        );
+    }
 }
 
 #[test]
@@ -3611,6 +3659,11 @@ fn forward_request_receipt_includes_agent_links() {
 
     let receipt = forward_request_receipt("org_123", "ep_123", "req_123", &response);
 
+    for args in receipt["next_actions_argv"].as_array().unwrap() {
+        let args: Vec<String> = serde_json::from_value(args.clone()).unwrap();
+        assert_eq!(&args[args.len() - 2..], ["--org", "org_123"]);
+        Cli::try_parse_from(args).unwrap();
+    }
     assert_eq!(receipt["status"], "pending");
     assert_eq!(receipt["delivery_status"], "queued");
     assert_eq!(receipt["resource_uri"], "hooklistener://forwards/fwd_123");
@@ -3625,7 +3678,7 @@ fn forward_request_receipt_includes_agent_links() {
     );
     assert_eq!(
         receipt["next_actions"][0],
-        "hooklistener endpoint show-forward fwd_123"
+        "hooklistener endpoint show-forward fwd_123 --org org_123"
     );
 }
 
@@ -3698,6 +3751,30 @@ fn listen_webhook_event_includes_request_resource_uri() {
         "hooklistener://endpoints/by-slug/github-webhooks"
     );
     assert_eq!(receipt["request"]["method"], "POST");
+}
+
+#[test]
+fn listener_receipts_classify_all_completed_exchanges() {
+    for (status, name, outcome) in [
+        (200, "forward_succeeded", "succeeded"),
+        (299, "forward_succeeded", "succeeded"),
+        (302, "forward_redirected", "redirect"),
+        (404, "forward_http_error", "http_error"),
+        (503, "forward_http_error", "http_error"),
+    ] {
+        let event = TunnelEvent::ForwardSuccess {
+            request_id: "id".into(),
+            target_url: "http://localhost:3000/orders".into(),
+            status,
+            duration_ms: 42,
+        };
+        let receipt = listen_event_receipt(&event, "orders", "http://localhost:3000", None);
+        assert_eq!(receipt["event"], name);
+        assert_eq!(receipt["status"], outcome);
+        assert_eq!(receipt["status_code"], status);
+        assert_eq!(receipt["request_id"], "id");
+        assert_eq!(receipt["duration_ms"], 42);
+    }
 }
 
 #[test]

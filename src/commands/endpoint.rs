@@ -5,16 +5,18 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use clap::Subcommand;
 use reqwest::Url;
 use std::ops::ControlFlow;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::api::{ApiClient, RequestWaitFilters};
-use crate::cli::{HttpMethod, format_duration, parse_duration, parse_duration_within};
+use crate::cli::{
+    HttpMethod, format_duration, parse_duration, parse_duration_within, shell_command,
+};
 use crate::commands::confirm_destructive_action;
 use crate::credentials::{ensure_valid_token, require_organization};
 use crate::errors::RequestWaitTimeout;
 use crate::output::Stylize;
 use crate::receipts::{
-    forward_poll_command, forward_poll_path, forward_resource_uri, request_forwards_resource_uri,
+    forward_poll_argv, forward_poll_path, forward_resource_uri, request_forwards_resource_uri,
     request_resource_uri,
 };
 use crate::render::{
@@ -39,6 +41,9 @@ pub enum EndpointAction {
     },
     /// List debug endpoints for an organization
     List {
+        /// Print one endpoint ID per line. Omit --json
+        #[arg(long, conflicts_with = "json")]
+        ids: bool,
         /// Organization ID (overrides the configured default)
         #[arg(short = 'o', long, value_name = "ORG_ID")]
         org: Option<String>,
@@ -116,7 +121,7 @@ pub enum EndpointAction {
         /// JSON body value at a JSON Pointer, as /POINTER=VALUE; repeatable. VALUE is read as JSON when it parses: 42 is a number, '"42"' a string
         #[arg(long = "body", value_name = "/POINTER=VALUE")]
         body: Vec<String>,
-        /// Maximum wait, such as 60, 2m, or 1h (up to 1h) [default: 30s]
+        /// Wait up to 1h. Use 0 for one check, 500ms for half a second, or 5m for five minutes [default: 30s]
         #[arg(long, value_name = "DURATION", value_parser = parse_duration_within(Duration::ZERO, MAX_REQUEST_WAIT))]
         timeout: Option<Duration>,
         /// Organization ID (overrides the configured default)
@@ -145,7 +150,7 @@ pub enum EndpointAction {
         /// HTTP method override
         #[arg(long, value_enum, ignore_case = true)]
         method: Option<HttpMethod>,
-        /// Validate scope and print the forward plan without queueing delivery
+        /// Preview without sending. --json includes next_action_argv with organization and method overrides
         #[arg(long)]
         dry_run: bool,
         /// Organization ID (overrides the configured default)
@@ -195,7 +200,7 @@ pub async fn execute(action: EndpointAction, json: bool, yes: bool) -> Result<Co
                 }))?;
             } else {
                 print_status(OutputStatus::Ok, "ENDPOINT CREATED");
-                println!();
+                outln!();
                 print_endpoint_detail(&endpoint);
                 print_field(
                     "ORGANIZATION",
@@ -211,13 +216,15 @@ pub async fn execute(action: EndpointAction, json: bool, yes: bool) -> Result<Co
                 );
             }
         }
-        EndpointAction::List { org } => {
+        EndpointAction::List { org, ids } => {
             let mut config = config::Config::load()?;
             let organization_id = require_organization(org, &config)?;
             let token = ensure_valid_token(&mut config).await?;
             let client = ApiClient::with_organization(token, Some(organization_id.clone()))?;
             let endpoints = client.list_endpoints().await?;
-            if json {
+            if ids {
+                crate::render::print_ids(endpoints.iter().map(|endpoint| endpoint.id.as_str()))?;
+            } else if json {
                 print_json(&serde_json::json!({
                     "organization_id": organization_id,
                     "endpoints": endpoints
@@ -481,8 +488,6 @@ pub async fn execute(action: EndpointAction, json: bool, yes: bool) -> Result<Co
 
 const DEFAULT_REQUEST_WAIT: Duration = Duration::from_secs(30);
 const MAX_REQUEST_WAIT: Duration = Duration::from_secs(60 * 60);
-/// The server holds one wait call for at most a minute.
-const MAX_SERVER_WAIT_SECONDS: u64 = 60;
 
 /// `--since` as the server takes it: a duration becomes the time that long
 /// ago, and an RFC 3339 time or a request ID goes as it is. Without it, the
@@ -537,43 +542,27 @@ pub async fn run_endpoint_wait(
     let organization_id = require_organization(org, &config)?;
     let token = ensure_valid_token(&mut config).await?;
     let client = ApiClient::with_organization(token, Some(organization_id.clone()))?;
-    let deadline = Instant::now() + timeout;
-
-    // Each call waits up to a minute. Later calls keep the same --since, so a
-    // request that arrives between two calls still matches.
-    loop {
-        let seconds = deadline
-            .saturating_duration_since(Instant::now())
-            .as_secs()
-            .min(MAX_SERVER_WAIT_SECONDS);
-
-        if let Some(request) = client
-            .wait_for_endpoint_request(&endpoint_id, &filters, seconds)
-            .await?
-        {
-            if json {
-                print_json(&serde_json::json!({
-                    "status": "received",
-                    "organization_id": organization_id,
-                    "endpoint_id": endpoint_id,
-                    "request": request
-                }))?;
-            } else {
-                print_status(OutputStatus::Ok, "REQUEST RECEIVED");
-                println!();
-                print_endpoint_request_detail(&request);
-            }
-            return Ok(());
-        }
-
-        if deadline.saturating_duration_since(Instant::now()) < Duration::from_secs(1) {
-            return Err(RequestWaitTimeout {
-                endpoint_id,
-                timeout: format_duration(timeout),
-            }
-            .into());
-        }
+    let request = super::wait_until(timeout, |seconds| {
+        client.wait_for_endpoint_request(&endpoint_id, &filters, seconds)
+    })
+    .await?
+    .ok_or_else(|| RequestWaitTimeout {
+        endpoint_id: endpoint_id.clone(),
+        timeout: format_duration(timeout),
+    })?;
+    if json {
+        print_json(&serde_json::json!({
+            "status": "received",
+            "organization_id": organization_id,
+            "endpoint_id": endpoint_id,
+            "request": request
+        }))?;
+    } else {
+        print_status(OutputStatus::Ok, "REQUEST RECEIVED");
+        outln!();
+        print_endpoint_request_detail(&request);
     }
+    Ok(())
 }
 
 pub fn validate_forward_target_url(target_url: &str) -> Result<()> {
@@ -595,6 +584,29 @@ pub fn forward_method(method: Option<&str>, request: &api::DebugRequestDetail) -
         .unwrap_or_else(|| request.method.clone())
 }
 
+fn forward_argv<'a>(
+    org: &'a str,
+    endpoint: &'a str,
+    request: &'a str,
+    target: &'a str,
+    method: Option<&'a str>,
+) -> Vec<&'a str> {
+    let mut args = vec![
+        "hooklistener",
+        "endpoint",
+        "forward-request",
+        endpoint,
+        request,
+        target,
+        "--org",
+        org,
+    ];
+    if let Some(method) = method {
+        args.extend(["--method", method]);
+    }
+    args
+}
+
 pub fn forward_request_preview_receipt(
     organization_id: &str,
     endpoint_id: &str,
@@ -603,12 +615,10 @@ pub fn forward_request_preview_receipt(
     method: Option<&str>,
     request: &api::DebugRequestDetail,
 ) -> serde_json::Value {
+    let argv = forward_argv(organization_id, endpoint_id, request_id, target_url, method);
+    let next_action = shell_command(&argv);
     let method = forward_method(method, request);
     let request_resource_uri = request_resource_uri(request_id);
-    let next_action = format!(
-        "Run `hooklistener endpoint forward-request {endpoint_id} {request_id} {target_url}` without --dry-run to queue the forward."
-    );
-
     serde_json::json!({
         "dry_run": true,
         "status": "preview",
@@ -631,7 +641,8 @@ pub fn forward_request_preview_receipt(
         },
         "request_resource_uri": request_resource_uri,
         "receipt_resource_uri_template": "hooklistener://forwards/{forward_id}",
-        "next_action": next_action
+        "next_action": next_action,
+        "next_action_argv": argv
     })
 }
 
@@ -645,9 +656,16 @@ pub fn forward_request_receipt(
     let request_resource_uri = request_resource_uri(request_id);
     let request_forwards_resource_uri = request_forwards_resource_uri(request_id);
     let poll_url = forward_poll_path(&response.forward_id);
-    let poll_command = forward_poll_command(&response.forward_id);
-    let forwards_command =
-        format!("hooklistener endpoint list-forwards {endpoint_id} {request_id}");
+    let poll = forward_poll_argv(&response.forward_id, organization_id);
+    let forwards = [
+        "hooklistener",
+        "endpoint",
+        "list-forwards",
+        endpoint_id,
+        request_id,
+        "--org",
+        organization_id,
+    ];
 
     serde_json::json!({
         "status": &response.status,
@@ -667,10 +685,8 @@ pub fn forward_request_receipt(
             "request": request_resource_uri,
             "request_forwards": request_forwards_resource_uri
         },
-        "next_actions": [
-            poll_command,
-            forwards_command
-        ],
+        "next_actions": [shell_command(&poll), shell_command(&forwards)],
+        "next_actions_argv": [poll, forwards],
         "forward": response
     })
 }
@@ -683,6 +699,8 @@ pub fn print_forward_request_preview(
     method: Option<&str>,
     request: &api::DebugRequestDetail,
 ) {
+    let argv = forward_argv(organization_id, endpoint_id, request_id, target_url, method);
+    let next_action = shell_command(&argv);
     let method = forward_method(method, request);
     let request_resource_uri = request_resource_uri(request_id);
     let endpoint_id = sanitize_terminal(endpoint_id, TerminalTextLayout::Inline);
@@ -712,7 +730,7 @@ pub fn print_forward_request_preview(
             output_field("ORGANIZATION", organization_id.dim()),
             output_field(
                 "NEXT",
-                "Run without --dry-run to queue the forward; receipt will be hooklistener://forwards/<forward_id>.",
+                sanitize_terminal(&next_action, TerminalTextLayout::Inline),
             ),
         ],
     );
@@ -725,7 +743,7 @@ pub fn print_forward_request_accepted(
     response: &api::EndpointRequestForwardResponse,
 ) {
     let forward_resource = forward_resource_uri(&response.forward_id);
-    let poll_command = forward_poll_command(&response.forward_id);
+    let poll_command = shell_command(&forward_poll_argv(&response.forward_id, organization_id));
 
     print_status_block(
         OutputStatus::Ok,
@@ -838,7 +856,7 @@ pub fn print_endpoints(endpoints: &[api::DebugEndpointSummary]) {
         return;
     }
 
-    let mut table = new_table(&["ID", "Slug", "Status", "Webhook URL", "Name"]);
+    let mut table = crate::render::RecordLayout::Endpoints.table();
     for endpoint in endpoints {
         table.add_row(vec![
             sanitize_terminal(&endpoint.id, TerminalTextLayout::Inline).into_owned(),
@@ -848,7 +866,7 @@ pub fn print_endpoints(endpoints: &[api::DebugEndpointSummary]) {
             sanitize_terminal(&endpoint.name, TerminalTextLayout::Inline).into_owned(),
         ]);
     }
-    println!("{table}");
+    outln!("{table}");
 }
 
 pub fn print_endpoint_detail(endpoint: &api::DebugEndpointSummary) {
@@ -898,7 +916,7 @@ pub fn print_endpoint_requests(response: &api::EndpointRequestsResponse) {
             sanitize_terminal(&request.remote_addr, TerminalTextLayout::Inline).into_owned(),
         ]);
     }
-    println!("{table}");
+    outln!("{table}");
     print_pagination(&response.pagination);
 }
 
@@ -935,13 +953,13 @@ pub fn print_endpoint_request_detail(request: &api::DebugRequestDetail) {
         );
     }
 
-    println!();
+    outln!();
     print_key_value_map("Headers:", &request.headers, ": ");
 
-    println!();
+    outln!();
     print_key_value_map("Query Params:", &request.query_params, "=");
 
-    println!();
+    outln!();
     print_body_section(
         "Body:",
         request.body.as_deref().or(request.body_preview.as_deref()),
@@ -983,7 +1001,7 @@ pub fn print_endpoint_request_forwards(response: &api::EndpointRequestForwardsRe
             target,
         ]);
     }
-    println!("{table}");
+    outln!("{table}");
     print_pagination(&response.pagination);
 }
 
@@ -1025,7 +1043,7 @@ pub fn print_forward_detail(forward: &api::DebugRequestForwardDetail) {
         );
     }
 
-    println!();
+    outln!();
     print_key_value_map("Request Headers:", &forward.request_headers, ": ");
 
     if forward
@@ -1033,11 +1051,11 @@ pub fn print_forward_detail(forward: &api::DebugRequestForwardDetail) {
         .as_deref()
         .is_some_and(|b| !b.is_empty())
     {
-        println!();
+        outln!();
         print_body_section("Request Body:", forward.request_body.as_deref());
     }
 
-    println!();
+    outln!();
     print_key_value_map("Response Headers:", &forward.response_headers, ": ");
 
     if forward
@@ -1045,7 +1063,7 @@ pub fn print_forward_detail(forward: &api::DebugRequestForwardDetail) {
         .as_deref()
         .is_some_and(|b| !b.is_empty())
     {
-        println!();
+        outln!();
         print_body_section("Response Body:", forward.response_body.as_deref());
     }
 }

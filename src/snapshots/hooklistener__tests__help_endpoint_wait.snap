@@ -1,5 +1,5 @@
 ---
-source: src/main.rs
+source: src/tests.rs
 expression: "render_help_snapshot(&[\"endpoint\", \"wait\"])"
 ---
 Wait for a request matching the filters to reach an endpoint
@@ -21,12 +21,13 @@ Options:
       --body </POINTER=VALUE>    JSON body value at a JSON Pointer, as /POINTER=VALUE; repeatable.
                                  VALUE is read as JSON when it parses: 42 is a number, '"42"' a
                                  string
-      --timeout <DURATION>       Maximum wait, such as 60, 2m, or 1h (up to 1h) [default: 30s]
+      --timeout <DURATION>       Wait up to 1h. Use 0 for one check, 500ms for half a second, or 5m
+                                 for five minutes [default: 30s]
   -o, --org <ORG_ID>             Organization ID (overrides the configured default)
   -h, --help                     Print help (see more with '--help')
 
 Global options:
-      --json               Output supported command responses or event streams as JSON
+      --json               Emit one JSON document, or one JSON object per line for live streams
       --color <COLOR>      Styling policy for human output [default: auto] [possible values: auto,
                            always, never]
       --yes                Confirm destructive commands without an interactive prompt

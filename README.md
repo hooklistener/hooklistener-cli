@@ -46,12 +46,18 @@ hooklistener --version
 
 ## Quick start
 
+Run `hooklistener` without arguments for common tasks and copyable examples. Use `hooklistener --help` for every command and `hooklistener tunnel --help` for tunnel options.
+
 For a 15-minute guest URL, run `hooklistener anon tunnel 3000`. To start a signed-in tunnel, run the following commands.
 
 ```bash
 hooklistener login
+hooklistener org list
+hooklistener org use <organization-id>
 hooklistener tunnel 3000
 ```
+
+To copy the device code automatically in an interactive terminal, use `hooklistener login --copy`. A canceled or failed `login --force` keeps the saved login.
 
 Wait for the connected state, then use the returned HTTPS URL as your callback. The sender receives your local handler's response. Add `--check` to test a TCP connection before starting, or use `--target https://localhost:8443/webhooks` for a trusted HTTPS server and base path.
 
@@ -317,8 +323,13 @@ Most non-interactive commands support `--json` for scripts, agents, and CI:
 hooklistener --json org list
 hooklistener --json endpoint show-request <endpoint-id> <request-id>
 hooklistener --json endpoint forward-request \
-  <endpoint-id> <request-id> http://localhost:3000/webhooks --dry-run
+  <endpoint-id> <request-id> https://example.com/webhooks \
+  --org <organization-id> --method PATCH --dry-run
 ```
+
+The preview includes a shell command in `next_action` and an argument array in `next_action_argv`. Both carry the resolved organization and any method override. Review the destination before executing either one. The resulting delivery is queued by the service. Its receipt includes `next_actions_argv` for polling and listing attempts.
+
+For a plain list of IDs, run `hooklistener org list --ids` or `hooklistener endpoint list --ids`. Each prints one ID per line. Use `--json` on its own for all fields.
 
 In CI and other noninteractive environments, authenticate with environment variables instead of `hooklistener login`:
 
@@ -328,7 +339,7 @@ export HOOKLISTENER_ORG=<organization-id>
 hooklistener --json endpoint list
 ```
 
-`HOOKLISTENER_TOKEN` takes precedence over the saved login, is sent as-is, and is never refreshed or written to disk. `HOOKLISTENER_ORG` is used when `--org` is not passed and takes precedence over the default set with `org use`. `config show` reports which source is active.
+`HOOKLISTENER_TOKEN` takes precedence over the saved login, is sent as-is, and is never refreshed or written to disk. `HOOKLISTENER_ORG` is used when `--org` is not passed and takes precedence over the default set with `org use`. `config show` and `org list` report the effective organization, its source, and any different saved default. For `tunnel` subcommands, the organization on the subcommand wins over a parent `tunnel --org`. Both take precedence over the environment. The JSON fields `organization_source` and `saved_organization_id` let scripts distinguish the two. The marker in `org list` follows the effective choice.
 
 Long-running `listen --json` and `tunnel --json` commands emit newline-delimited JSON. Each line is a receipt or event, so consumers can process connection state, captured request URIs, and forwarding outcomes as they happen.
 
@@ -339,13 +350,15 @@ hooklistener --json anon tunnel 3000 --ttl 900 --save-claim
 hooklistener --json tunnel events --cursor <cursor> --follow
 ```
 
+**Listener event compatibility.** Consumers of `listen --json` should handle `forward_succeeded` for 2xx, `forward_redirected` for 3xx, `forward_http_error` for 4xx and 5xx, and `forward_failed` when forwarding fails without a usable HTTP response. Join events by `request_id`. HTTP responses include `status_code` and `duration_ms`.
+
 Tunnel delivery is independent from terminal rendering. If a slow or stalled consumer fills the presentation queue, the CLI continues reading requests and returning local responses, then emits a recoverable `stream_gap` event with the number of presentation events omitted. Treat the displayed request history as incomplete after a gap; delivery itself is unaffected.
 
 The relay runtime admits at most 8 local requests and 64 MiB of retained request bodies at once. Inbound streams, buffered local responses, and the serialized WebSocket writer have separate count and byte ceilings. Requests rejected before the local connection begins report `known_not_executed`; cancellations or failures after forwarding begins report `outcome_unknown`.
 
 Tunnel lifecycle receipts use `hooklistener.tunnel.receipt/1`; durable events use `hooklistener.tunnel.event/1` and include an event ID, journal position, sequence, opaque resume cursor, and canonical resource links. `--json` is noninteractive and writes only NDJSON to stdout. Persist event cursors and, after a `cursor_expired` error, rehydrate from the supplied resource links before resuming at the earliest cursor. If no earliest cursor is supplied, resync the resources and request a fresh cursor.
 
-Runtime errors use a consistent envelope:
+With `--json`, command-line usage errors now write a `usage_error` document to stdout and exit `2`. This includes `hooklistener --json` without a command. Explicit `--help` and `--version` still print text. Runtime errors use the same envelope.
 
 ```json
 {"$schema":"hooklistener.cli.error/1","schema_version":1,"type":"error","error":{"causes":[],"code":"command_failed","hint":null,"message":"..."},"ok":false}
@@ -356,6 +369,8 @@ Exit status `0` means success, `1` means a runtime failure, `2` means command-li
 `--json`, `--color`, `--yes`, `--log-level`, `--log-dir`, and `--log-stdout` are global flags and are accepted before or after any subcommand, so `hooklistener tunnel --log-level debug prepare` and `hooklistener --log-level debug tunnel prepare` are equivalent.
 
 ### Wait for a webhook in CI
+
+For both `endpoint wait` and `inbox wait`, `--timeout 0` checks once. Positive waits accept fractions of a second such as `500ms`. The client rounds each server poll up to whole seconds and enforces the requested deadline locally.
 
 `endpoint wait` prints the first request that matches its filters and exits `0`, or exits `1` with the `wait_timeout` error code when `--timeout` passes first. Use it to check that your system sends the webhook it should:
 
@@ -415,14 +430,41 @@ The following spellings still parse and behave as before. The `endpoint` and `an
 
 ## Terminal behavior
 
-Human output adapts to the terminal. Styling is disabled when output is redirected, when `NO_COLOR` is set, or when you pass `--color never`.
+Human output adapts to the terminal. When a table would squeeze out the URL, `endpoint list` and `monitor list` group related fields and keep the full ID on its own line. Styling is disabled when output is redirected, when `NO_COLOR` is set, or when you pass `--color never`.
 
 ```bash
 hooklistener --color never endpoint list
 NO_COLOR=1 hooklistener monitor list
 ```
 
-Live views are keyboard operated and show the available shortcuts in their status bar. Generate completions with `hooklistener completions <shell>`; accepted shell names are `bash`, `zsh`, `fish`, `powershell`, and `elvish`.
+Use `?` for scrollable keyboard help. The live views fit terminals of at least 40×12. A smaller terminal shows a resize prompt and suspends actions until the selection is visible again. `Ctrl+C` exits at any time.
+
+### Compare requests in a tunnel
+
+Select a failed request and press `Enter`. At 120 columns by 20 rows or larger, the response opens beside the live list. At smaller sizes a preview opens below the list. Use `↑` and `↓` to move through requests in the split view and `←` and `→` to inspect headers, the request body or the response. The preview limits how much it formats. Press `d` for a searchable view of everything captured.
+
+To compare a 503 with an earlier success, press `]` to move to an older request with the same method and path. Press `[` to move to a newer one. Query strings may differ. These keys respect filters and the pinned view, so clear a `status:503` filter to see successes. New arrivals keep the inspector on the selected request. `Esc` closes the preview and `Home` resumes following new requests.
+
+### Keyboard reference
+
+| Task | Keys |
+| --- | --- |
+| Select or scroll | `↑` `↓` or `k` `j`, `PgUp` `PgDn`, `Home` `End` |
+| Follow new requests | `End` in Listen, `Home` in Tunnel |
+| Filter the list | `/` then text or a field such as `status:503`, `id:abc`, `method:POST` or `body:invoice`. `Enter` applies, `Esc` cancels edits or clears an applied filter. |
+| Inspect a request | `Enter` in Listen. In Tunnel, `Enter` expands and `d` opens details. |
+| Compare requests in Tunnel | `]` for older or `[` for newer on the same route. Works in the list, split view and full details. |
+| Inspect details | `Tab` or `←` `→` changes tabs. `/` finds text in the current tab. `n` and `N` move between matches. `b` returns to the list. |
+| Use tunnel actions | `a` opens the menu. `p` pins, `Tab` shows pins, `i` copies the ID, `u` copies the request URL and `c` copies the base URL. |
+| Reconnect or replay | `Ctrl+R` reconnects a tunnel. `r` replays a complete captured input when enabled. Replays can repeat side effects. |
+| Forward from Listen | `f` edits a loopback destination. `Enter` sends. `Esc` discards edits. `r` reuses the last destination that returned an HTTP response for this request. |
+| Export from Listen | `e` opens cURL and JSON choices. cURL uses the confirmed URL or the configured target plus the captured path, with the captured query parameters. |
+
+Each history retains up to 500 requests or 128 MiB of capture and search data, whichever comes first. Pins expire with the request. An open detail can remain as an expired snapshot. A skipped-event warning stays visible until you acknowledge it with `!` in the tunnel list.
+
+Listener bodies over 256 KiB are stored as UTF-8 previews. JSON export reports `body_state` as `complete`, `preview` or `unavailable`. Manual send and cURL require a full body. Use JSON export for payloads containing NUL bytes, which shell arguments cannot represent. Leaving the TUI during a send cannot recall a request already delivered to the handler.
+
+Generate completions with `hooklistener completions <shell>` for `bash`, `zsh`, `fish`, `powershell` or `elvish`.
 
 ## Configuration
 

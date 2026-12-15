@@ -17,9 +17,9 @@ use crate::receipts::{
     listen_started_receipt, reconnect_failure_reason,
 };
 use crate::render::print_json_line;
-use crate::tui::{restore_terminal, run_app, setup_terminal};
+use crate::tui::{run_app, setup_terminal};
 use crate::tunnel::TunnelEvent;
-use crate::{api, config, logo, output, target_policy, tunnel};
+use crate::{api, config, output, target_policy, tunnel};
 
 pub async fn execute(
     endpoint_slug: String,
@@ -52,8 +52,8 @@ pub async fn execute(
         let target = target_policy.display_url();
 
         // Setup TUI for listen command
-        let mut terminal = setup_terminal()?;
         let mut app = App::new()?;
+        let mut session = setup_terminal()?;
         app.monochrome = !output::styles_enabled();
 
         // Set app state to listening
@@ -82,19 +82,17 @@ pub async fn execute(
             }
         });
 
-        let logo_rx = logo::spawn_logo_animation();
         let res = run_app(
-            &mut terminal,
+            &mut session.terminal,
             &mut app,
             event_rx,
             None,
             None,
-            Some(logo_rx),
             update_handle,
         )
         .await;
 
-        restore_terminal(&mut terminal)?;
+        drop(session);
 
         if let Err(err) = res {
             error!(error = %err, "Application terminated with error");

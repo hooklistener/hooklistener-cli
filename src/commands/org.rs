@@ -4,7 +4,7 @@ use anyhow::{Result, anyhow};
 use clap::Subcommand;
 
 use crate::api::ApiClient;
-use crate::credentials::ensure_valid_token;
+use crate::credentials::{ensure_valid_token, organization_scope};
 use crate::output::Stylize;
 use crate::render::{
     OutputField, OutputStatus, TerminalTextLayout, new_table, output_field, print_empty_state,
@@ -15,7 +15,11 @@ use crate::{api, config};
 #[derive(Subcommand)]
 pub enum OrgAction {
     /// List organizations available to your account
-    List,
+    List {
+        /// Print one organization ID per line. Omit --json
+        #[arg(long, conflicts_with = "json")]
+        ids: bool,
+    },
     /// Set the default organization
     Use {
         /// Organization ID (from `org list`)
@@ -27,18 +31,24 @@ pub enum OrgAction {
 
 pub async fn execute(action: OrgAction, json: bool) -> Result<()> {
     match action {
-        OrgAction::List => {
+        OrgAction::List { ids } => {
             let mut config = config::Config::load()?;
             let token = ensure_valid_token(&mut config).await?;
             let client = ApiClient::with_organization(token, None)?;
             let organizations = client.list_organizations().await?;
-            if json {
+            let scope = organization_scope(None, &config);
+            if ids {
+                crate::render::print_ids(organizations.iter().map(|org| org.id.as_str()))?;
+            } else if json {
                 print_json(&serde_json::json!({
-                    "selected_organization_id": config.selected_organization_id,
+                    "selected_organization_id": scope.id,
+                    "organization_source": scope.source,
+                    "saved_organization_id": config.selected_organization_id,
                     "organizations": organizations
                 }))?;
             } else {
-                print_organizations(&organizations, config.selected_organization_id.as_deref());
+                super::config::print_scope(&scope, &config);
+                print_organizations(&organizations, scope.id.as_deref());
             }
         }
         OrgAction::Use { org_id } => {
@@ -59,31 +69,39 @@ pub async fn execute(action: OrgAction, json: bool) -> Result<()> {
 
             config.selected_organization_id = Some(org_id.clone());
             config.save()?;
+            let scope = organization_scope(None, &config);
             if json {
                 print_json(&serde_json::json!({
                     "status": "ok",
-                    "selected_organization_id": org_id,
+                    "selected_organization_id": scope.id,
+                    "organization_source": scope.source,
+                    "saved_organization_id": org_id,
                     "organization_name": organization_name
                 }))?;
             } else {
                 print_status_block(
                     OutputStatus::Ok,
-                    "ORGANIZATION SELECTED",
+                    "DEFAULT ORGANIZATION SAVED",
                     &organization_selected_fields(&organization_name, &org_id),
                 );
+                super::config::print_scope(&scope, &config);
             }
         }
         OrgAction::Clear => {
             let mut config = config::Config::load()?;
             config.selected_organization_id = None;
             config.save()?;
+            let scope = organization_scope(None, &config);
             if json {
                 print_json(&serde_json::json!({
                     "status": "ok",
-                    "selected_organization_id": null
+                    "selected_organization_id": scope.id,
+                    "organization_source": scope.source,
+                    "saved_organization_id": null
                 }))?;
             } else {
-                print_status(OutputStatus::Ok, "ORGANIZATION CLEARED");
+                print_status(OutputStatus::Ok, "DEFAULT ORGANIZATION CLEARED");
+                super::config::print_scope(&scope, &config);
             }
         }
     }
@@ -99,7 +117,11 @@ pub(crate) fn organization_selected_fields(
     vec![
         output_field(
             "NAME",
-            sanitize_terminal(organization_name, TerminalTextLayout::Inline).bold(),
+            sanitize_terminal(
+                crate::render::value_or_dash(Some(organization_name)),
+                TerminalTextLayout::Inline,
+            )
+            .bold(),
         ),
         output_field(
             "ORGANIZATION",
@@ -117,7 +139,7 @@ pub fn print_organizations(organizations: &[api::Organization], selected_org: Op
         return;
     }
 
-    println!(
+    outln!(
         "{}",
         render_organizations_table(organizations, selected_org)
     );

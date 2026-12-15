@@ -3,29 +3,30 @@ source: src/ui.rs
 expression: snapshot
 ---
 
- ┌ HTTP Tunnel ───────────────────────────────────────────────────────────────────────────────────────────────────────┐
- │ hooklistener  ● connected  ephemeral                                                                               │
- │ https://snap.hook.events  →  localhost:3000                                                                        │
- └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
-  Statistics ──────────────────────────────────────────────────────────────────────────────────────────────────────────
-  Requests 1  2xx 1  4xx 0  5xx 0  E┌ Actions ────────────────────────────────────┐ 42ms
-                                    │  req-sn  POST /webhooks/orders?source=insta │
-  Live Requests (1) | Enter expand |│                                             │────────────────────────────────────
-   ID       Age    Method   Path    │  Tab    View pinned only                    │ Duration   Size     From
-                                    │  D      Details                             │
- ▸ req-sn   now    POST     /webhook│  P      Pin request                         │ 42ms       34b      --
-                                    │  R      Replay  exact input unavailable     │
-                                    │  U      Copy request URL                    │
-                                    │  I      Copy request ID                     │
-                                    │  C      Copy base URL                       │
-                                    │  Ctrl+R Reconnect tunnel                    │
-                                    │                                             │
-                                    │  Esc  Close                                 │
-                                    └─────────────────────────────────────────────┘
+  hooklistener  /  tunnel  ephemeral                                                                       ● connected
+  https://snap.hook.events → http://localhost:3000
+
+    UTC       Status  Method  Path                                                ms  Source                 ID
+  ▸ 00:00:00  200     POST    /webhooks/orders?source=insta                       42  --                     req-…001
 
 
 
 
 
 
- Tunnel (1)  ↑↓ Select | Enter Expand | Tab Pins | P Pin | A Actions | / Filter | Q Quit                 API connected
+
+
+                                                                                                             Avg 42 ms
+  Total 1  2xx 1  3xx 0  4xx 0  5xx 0  Net errors 0                                              1 / 1   Follow Paused
+  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Actions  req-…001    POST /webhooks/orders?source=insta                                                          200
+
+  D       Details                                            U       Copy request URL
+
+  R       Replay Off · no exact input                        I       Copy request ID
+
+  P       Pin in recent history                              C       Copy base URL
+
+  Tab     View pinned only                                   Ctrl+R  Reconnect tunnel
+
+  Esc  Close    ? Help    Q Quit                                                                             Signed in

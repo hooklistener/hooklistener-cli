@@ -11,7 +11,7 @@ Commands:
   show         Show an anonymous endpoint
   list-events  List captured events for an anonymous endpoint [aliases: events]
   show-event   Show a captured event [aliases: event]
-  tunnel       Expose a local HTTP server without signing in
+  tunnel       Expose a local HTTP server without signing in. --json streams JSON Lines
   claim        Keep a guest URL before expiry. Chosen names need a paid slot. Guest history is
                discarded
   help         Print this message or the help of the given subcommand(s)
@@ -20,7 +20,7 @@ Options:
   -h, --help  Print help
 
 Global options:
-      --json               Output supported command responses or event streams as JSON
+      --json               Emit one JSON document, or one JSON object per line for live streams
       --color <COLOR>      Styling policy for human output [default: auto] [possible values: auto,
                            always, never]
       --yes                Confirm destructive commands without an interactive prompt

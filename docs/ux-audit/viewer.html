@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hooklistener · Terminal review</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0 auto;padding:24px clamp(10px,4vw,70px) 118px;background:#f4f4f1;color:#232420;font:14px/1.45 system-ui,sans-serif;max-width:2100px}
+header,nav,footer{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{justify-content:space-between;border-bottom:1px solid #d5d6ce;padding-bottom:16px}
+h1{font-size:19px;letter-spacing:-.4px;margin:0}
+small,#context{color:#5d6057}
+nav{margin:20px 0}
+label{display:grid;gap:4px;font-size:12px;color:#53564d;min-width:0}
+select,button{font:500 14px/1.25 system-ui;color:#22241e;padding:8px 11px;background:white;border-radius:6px;border:1px solid #cccdc7;cursor:pointer;max-width:100%}
+:focus-visible{outline:3px solid #2461b7;outline-offset:2px}
+#view{max-width:min(100%,520px)}
+#screen{background:#121410;color:#dfdfd8;--Red:#f38d7d;--Green:#9fcc84;--Yellow:#dfbe62;--Blue:#90bdeb;overflow:auto;max-height:calc(100vh - 270px);min-height:180px;border-radius:6px;box-shadow:0 2px 6px #0001}
+#screen.light{background:white;color:#1c211a;--Red:#972c24;--Blue:#275599;--Yellow:#835700;--Green:#226121}
+pre{font:13.28px/1.4 "Berkeley Mono","TX-02",Menlo,Consolas,monospace;font-variant-ligatures:none;margin:0;width:max-content;min-width:100%;padding:16px}
+pre.tui{min-width:0;margin:auto;padding:0;position:relative;overflow:hidden}
+span.run{position:absolute;white-space:pre;unicode-bidi:isolate;direction:ltr}
+#context{margin-top:12px;font-size:13px}
+footer{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#dedfd9;border:1px solid #c9cac4;border-radius:10px;padding:4px;box-shadow:0 4px 13px #0001;gap:2px;width:max-content;max-width:96vw;justify-content:center}
+button{background:transparent;border:0}
+button[aria-pressed=true]{background:white;box-shadow:0 1px 3px #0002}
+button:hover{color:#1454a0}
+[hidden]{display:none}
+@media(max-width:560px){body{padding:10px 0 124px}header,nav,#context{margin:10px}nav{gap:6px}#screen{border-radius:0}button,select{padding:7px;font-size:12px}}
+</style>
+<header><h1>Hooklistener · Terminal review</h1><small>Local captures &nbsp; / &nbsp; Read only</small></header>
+<nav>
+<label>Surface<select id="mode"><option value="frames">Live TUI</option><option value="tables">Command output</option><option value="helps">Command help</option><option value="probes">CLI checks</option></select></label>
+<label>View<select id="view"></select></label>
+<label>Terminal<select id="size"></select></label>
+<label>Palette<select id="palette"><option>Dark</option><option>Light</option></select></label>
+<label>Text size<select id="zoom"><option value="1">100%</option><option value="2">200%</option></select></label>
+</nav>
+<main><div id="screen" tabindex="0" role="region" aria-label="Terminal capture"><pre id="output">Loading captures…</pre></div>
+<p id="context" aria-live="polite"></p></main>
+<footer aria-label="Fixture"></footer>
+<script type="module">
+const encoded=/*CAPTURES*/null
+if(!encoded) document.querySelector('pre').textContent='Generate the offline viewer with python3 docs/ux-audit/build.py'
+const stream=new Blob([Uint8Array.from(atob(encoded),c=>c.charCodeAt(0))]).stream().pipeThrough(new DecompressionStream('gzip'))
+const data=await new Response(stream).json()
+const el=id=>document.getElementById(id)
+const [mode,view,size,palette,zoom,screen,out,note]=['mode','view','size','palette','zoom','screen','output','context'].map(el)
+const footer=document.querySelector('footer')
+const labels=['Demo data','Worst case','Empty','One','1,284 events']
+const params=new URLSearchParams(location.hash.slice(1))
+let fixture=labels.includes(params.get('data'))?params.get('data'):labels[0]
+function selectOptions(element,options,choice){
+ element.replaceChildren(...options.map(s=>new Option(s,s)))
+ if(options.includes(choice))element.value=choice
+}
+selectOptions(size,[...new Set(Object.keys(data.frames).map(k=>k.split('/')[0]))],params.get('size')||'120x36')
+for(const x of [mode,zoom,palette])if([...x.options].some(o=>o.value===params.get(x.id)))x.value=params.get(x.id)
+function loadViews(choice){
+ const keys=Object.keys(({frames:data.frames['80x24/Demo data'],tables:data.tables['80/Demo data']})[mode.value]||data[mode.value])
+ selectOptions(view,keys,choice||({frames:'Expanded',tables:'endpoint list'})[mode.value])
+ render()
+}
+for(const label of labels){
+ const button=document.createElement('button')
+ button.textContent=label
+ button.onclick=()=>{fixture=label;render()}
+ footer.append(button)
+}
+function render(){
+ const m=mode.value,v=view.value,[w,h]=size.value.split('x').map(Number)
+ const query=new URLSearchParams({mode:m,view:v,size:size.value,data:fixture,palette:palette.value,zoom:zoom.value})
+ history.replaceState(null,'','#'+query)
+ size.parentElement.hidden=footer.hidden=['helps','probes'].includes(m)
+ for(const b of footer.children)b.setAttribute('aria-pressed',String(b.textContent===fixture))
+ screen.className=palette.value==='Light'?'light':''
+ out.replaceChildren()
+ out.className=''
+ out.style.cssText='font-size:'+13.28*Number(zoom.value)+'px'
+ if(m==='frames'){
+   const states=data.frames[size.value+'/'+fixture]
+   const fallback=['Forward','Forwarding state','Forward result','Forward result · End','After cancel','Replay after cancel','Stored export','Listener detail','Stored body','Text wrap','Export','Error'].includes(v)?'Listen':'Tunnel'
+   const rows=states[v]||states[fallback]
+   out.className='tui'
+   out.style.width=w+'ch'
+   out.style.height=h+'lh'
+   for(const [y,row] of rows.entries())for(const [x,text,fg,bg,bits] of row){
+     const s=document.createElement('span')
+     s.className='run';s.textContent=text
+     s.style.left=x+'ch';s.style.top=y+'lh'
+     s.style.color='var(--'+fg+',inherit)';s.style.backgroundColor='var(--'+bg+',transparent)'
+     if(bits&1)s.style.fontWeight='bold'
+     if(bits&2)s.style.opacity='.7'
+     if(bits&8)s.style.textDecoration='underline'
+     if(bits&64)s.style.filter='invert(1)'
+     out.append(s)
+   }
+   note.textContent=(states[v]?'':'No selection is possible with zero requests. Showing '+fallback+'. ')+
+     'Ratatui cells · '+w+' columns × '+h+' rows · '+fixture+(fixture==='1,284 events'?' · 500 retained':'')+
+     (v==='Expanded'&&states[v]?(w>=120?' · Split inspector · [ and ] move between requests for this route.':' · Inline preview · Use 120 columns and 20 rows for the split inspector.'):'')+
+     (v==='Forwarding state'?' · A slow response keeps this view open. Q exits while delivery may continue.':'')
+ }else if(m==='tables'){
+   out.textContent=data.tables[w+'/'+fixture][v]
+   note.textContent='hooklistener '+v+' · COLUMNS='+w+' · Raw output before terminal wrapping. '+(v==='inbox email'?'Summary fields for one email. Empty tests absent fields.':fixture==='1,284 events'?'Paged views show the first 50 results.':'')
+ }else if(m==='helps'){
+   out.textContent=data.helps[v]
+   note.textContent=v+' --help · Captured through a pipe · '+Object.keys(data.helps).length+' help pages'
+ }else{
+   const p=data.probes[v]
+   out.textContent='$ hooklistener'+(v==='(no arguments)'?'':' '+v)+'\n\nstdout\n'+(p.stdout||'∅\n')+'\nstderr\n'+(p.stderr||'∅\n')+'\nexit '+p.exit
+   note.textContent='Fresh home directory · No account or organization configured · Home path replaced with ~'
+ }
+ screen.scrollTop=screen.scrollLeft=0
+}
+mode.onchange=()=>loadViews()
+for(const x of [size,view,palette,zoom])x.onchange=render
+loadViews(params.get('view'))
+</script>
+</html>

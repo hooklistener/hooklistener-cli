@@ -52,7 +52,7 @@ impl JsonHighlighter {
                         ch.to_string(),
                         Style::default()
                             .fg(colors::STRUCTURE)
-                            .add_modifier(Modifier::BOLD),
+                            .add_modifier(Modifier::DIM),
                     ));
                     i += 1;
                 }
@@ -78,9 +78,7 @@ impl JsonHighlighter {
                     let is_key = Self::is_likely_key(&chars, new_i);
 
                     let style = if is_key {
-                        Style::default()
-                            .fg(colors::KEY)
-                            .add_modifier(Modifier::BOLD)
+                        Style::default().fg(colors::KEY)
                     } else {
                         Style::default().fg(colors::STRING)
                     };
@@ -117,17 +115,20 @@ impl JsonHighlighter {
                 }
                 // Newlines
                 '\n' => {
-                    lines.push(Line::from(current_line.clone()));
-                    current_line.clear();
+                    lines.push(Line::from(std::mem::take(&mut current_line)));
                     i += 1;
                 }
                 // Whitespace and other characters
                 _ => {
+                    let start = i;
+                    i += 1;
+                    while i < chars.len() && chars[i].is_ascii_whitespace() && chars[i] != '\n' {
+                        i += 1;
+                    }
                     current_line.push(Span::styled(
-                        ch.to_string(),
+                        chars[start..i].iter().collect::<String>(),
                         Style::default().fg(colors::TEXT),
                     ));
-                    i += 1;
                 }
             }
         }

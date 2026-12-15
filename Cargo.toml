@@ -1,6 +1,6 @@
 [package]
 name = "hooklistener-cli"
-version = "1.14.0"
+version = "1.15.0"
 edition = "2024"
 autobins = false
 description = "A fast, terminal-based CLI for browsing webhooks, forwarding events, and exposing local servers"
@@ -10,18 +10,22 @@ homepage = "https://hooklistener.com"
 readme = "README.md"
 keywords = ["webhook", "cli", "tunnel", "hooklistener"]
 categories = ["command-line-utilities", "development-tools", "web-programming"]
-exclude = [
-    ".github/",
-    "docs/",
-    "npm/",
-    "scripts/",
-    "tests/",
+# Publish only the CLI, its unit test data and the user-facing documentation.
+include = [
+    "/src/**/*.rs",
+    "/src/snapshots/*.snap",
+    "/fixtures/*.json",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE",
 ]
 
 [dependencies]
 # Keep the terminal backend, colors, and layout cache; omit unused macro helpers.
 ratatui = { version = "^0.30.0", default-features = false, features = ["crossterm", "underline-color", "layout-cache"] }
 crossterm = "0.29"
+unicode-segmentation = "1.13"
+unicode-width = "0.2"
 tokio = { version = "1.52", features = ["io-util", "macros", "net", "parking_lot", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-tungstenite = { version = "0.29", features = ["native-tls"] }
 futures-util = "0.3"
@@ -39,6 +43,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json",
 tracing-appender = "0.2"
 clap = { version = "4.6", features = ["derive", "wrap_help"] }
 clap_complete = "4.6"
+strsim = "0.11"
+memchr = "2.7"
 uuid = { version = "1.23", features = ["v4", "serde"] }
 base64 = "0.22"
 brotli = "8.0"

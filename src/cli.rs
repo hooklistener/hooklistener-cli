@@ -28,7 +28,7 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Commands>,
 
-    /// Output supported command responses or event streams as JSON
+    /// Emit one JSON document, or one JSON object per line for live streams
     #[arg(long, global = true, help_heading = "Global options")]
     pub json: bool,
 
@@ -100,7 +100,7 @@ impl LogLevel {
 
 #[derive(Subcommand)]
 pub enum Commands {
-    /// Forward events from a debug endpoint to a local URL
+    /// Forward events from a debug endpoint to a local URL. --json streams JSON Lines
     Listen {
         /// Debug endpoint slug (from `endpoint list`)
         endpoint_slug: String,
@@ -128,7 +128,7 @@ pub enum Commands {
     },
     /// Expose a local HTTP server after login. For a guest URL use anon tunnel
     #[command(
-        after_help = "EXAMPLES\n  hooklistener tunnel 3000\n  hooklistener tunnel 3000 --ephemeral\n  hooklistener tunnel prepare --target https://localhost:8443/webhooks --check\n  hooklistener tunnel 3000 --capture-replay\n  hooklistener anon tunnel 3000\n\nEligible organizations reuse an assigned URL by default. Check the connected URL.\nSubcommand flags override earlier defaults. Use --target or a host and port.\nManual replay can repeat side effects. Original signatures may expire."
+        after_help = "EXAMPLES\n  hooklistener tunnel 3000\n  hooklistener tunnel 3000 --ephemeral\n  hooklistener tunnel prepare --target https://localhost:8443/webhooks --check\n  hooklistener tunnel 3000 --capture-replay\n  hooklistener anon tunnel 3000\n\nEligible organizations reuse an assigned URL by default. Check the connected URL.\nPlace --org before or after a subcommand. The latter takes precedence.\nUse --target or a host and port for activation. --json streams JSON Lines while active.\nManual replay can repeat side effects. Original signatures may expire."
     )]
     Tunnel {
         #[command(subcommand)]
@@ -172,11 +172,14 @@ pub enum Commands {
         #[command(subcommand)]
         action: MonitorAction,
     },
-    /// Sign in with the device flow
+    /// Sign in with the device flow. Human output only, without --json
     Login {
         /// Start a new sign-in even if a valid token exists
         #[arg(long)]
         force: bool,
+        /// Copy the device code to the clipboard in an interactive terminal
+        #[arg(long)]
+        copy: bool,
     },
     /// Sign out and delete the stored token
     Logout,
@@ -202,7 +205,7 @@ pub enum Commands {
         #[arg(short, long, value_name = "N", default_value = "10")]
         keep: usize,
     },
-    /// Print a shell completion script
+    /// Print a raw shell completion script. Omit --json
     Completions {
         /// Shell to generate completions for
         #[arg(value_enum, ignore_case = true, value_name = "SHELL")]
@@ -371,4 +374,42 @@ pub fn resolve_millis_flag(
         return Some(ms);
     }
     duration.map(duration_millis)
+}
+
+#[cfg(any(not(windows), test))]
+fn posix_shell_quote(argument: &str) -> String {
+    format!("'{}'", argument.replace('\'', "'\\''"))
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn powershell_quote(argument: &str) -> String {
+    format!("'{}'", argument.replace('\'', "''"))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn shell_quote(argument: &str) -> String {
+    posix_shell_quote(argument)
+}
+
+#[cfg(windows)]
+pub(crate) fn shell_quote(argument: &str) -> String {
+    powershell_quote(argument)
+}
+
+/// Keep everyday arguments readable and quote data that the shell might interpret.
+pub(crate) fn shell_command(args: &[&str]) -> String {
+    args.iter()
+        .map(|arg| {
+            if !arg.is_empty()
+                && arg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_./:".contains(&b))
+            {
+                (*arg).to_owned()
+            } else {
+                shell_quote(arg)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }

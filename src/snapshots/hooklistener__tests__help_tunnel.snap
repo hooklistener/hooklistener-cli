@@ -8,10 +8,10 @@ Usage: hooklistener tunnel [OPTIONS] [PORT] [COMMAND]
 
 Commands:
   prepare  Validate authentication, schema compatibility, and the activation plan without connecting
-  start    Prepare and activate a relay (the default when no subcommand is given)
+  start    Activate a relay (the default). --json streams JSON Lines
   list     List tunnel sessions
   status   Show a tunnel session
-  events   List lifecycle events, optionally following new ones
+  events   List lifecycle events. --json emits one line per event plus a cursor receipt
   capture  Show a redacted capture
   attempt  Show a delivery attempt
   stop     Stop a tunnel session, even if its CLI process is gone
@@ -27,7 +27,8 @@ Options:
       --check               Test a TCP connection to the pinned local target before proceeding
       --host <HOST>         Local host to forward to [default: localhost]
       --allow-non-loopback  Allow a host that resolves outside loopback
-      --capture-replay      Keep exact inputs up to 64 KiB in interactive memory for manual replay
+      --capture-replay      Keep exact inputs up to 64 KiB for replay. Active sessions require a TUI
+                            without --json
   -o, --org <ORG_ID>        Organization ID (overrides the configured default)
   -s, --slug <SLUG>         Static tunnel slug to attach (from `static-tunnel create`)
       --ephemeral           Request a temporary URL even when an assigned URL is available
@@ -35,7 +36,7 @@ Options:
   -h, --help                Print help
 
 Global options:
-      --json               Output supported command responses or event streams as JSON
+      --json               Emit one JSON document, or one JSON object per line for live streams
       --color <COLOR>      Styling policy for human output [default: auto] [possible values: auto,
                            always, never]
       --yes                Confirm destructive commands without an interactive prompt
@@ -52,5 +53,6 @@ EXAMPLES
   hooklistener anon tunnel 3000
 
 Eligible organizations reuse an assigned URL by default. Check the connected URL.
-Subcommand flags override earlier defaults. Use --target or a host and port.
+Place --org before or after a subcommand. The latter takes precedence.
+Use --target or a host and port for activation. --json streams JSON Lines while active.
 Manual replay can repeat side effects. Original signatures may expire.

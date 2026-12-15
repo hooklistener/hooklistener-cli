@@ -376,7 +376,7 @@ pub async fn run_self_update(json: bool) -> Result<()> {
                     "current_version": CURRENT_VERSION,
                 }))?;
             } else {
-                println!(
+                outln!(
                     "{}",
                     crate::render::format_status_line(
                         crate::render::OutputStatus::Info,
@@ -385,12 +385,12 @@ pub async fn run_self_update(json: bool) -> Result<()> {
                     .yellow()
                     .bold()
                 );
-                println!();
-                println!(
+                outln!();
+                outln!(
                     "{}",
                     crate::render::format_field_line("METHOD", method.to_string().bold())
                 );
-                println!(
+                outln!(
                     "{}",
                     crate::render::format_field_line("COMMAND", cmd.green().bold())
                 );
@@ -403,7 +403,7 @@ pub async fn run_self_update(json: bool) -> Result<()> {
 
 async fn run_binary_self_update(json: bool) -> Result<()> {
     if !json {
-        println!(
+        outln!(
             "{}",
             crate::render::format_status_line(
                 crate::render::OutputStatus::Info,
@@ -462,26 +462,26 @@ async fn run_binary_self_update(json: bool) -> Result<()> {
             "latest_version": new_version,
         }))?;
     } else if status.is_updated() {
-        println!(
+        outln!(
             "\n{}",
             crate::render::format_status_line(crate::render::OutputStatus::Ok, "UPDATED")
                 .green()
                 .bold(),
         );
-        println!();
-        println!(
+        outln!();
+        outln!(
             "{}",
             crate::render::format_field_line("VERSION", new_version.bold())
         );
     } else {
-        println!(
+        outln!(
             "\n{}",
             crate::render::format_status_line(crate::render::OutputStatus::Ok, "UP TO DATE")
                 .green()
                 .bold(),
         );
-        println!();
-        println!(
+        outln!();
+        outln!(
             "{}",
             crate::render::format_field_line("VERSION", CURRENT_VERSION)
         );

@@ -4,6 +4,14 @@ use crate::receipts::COMMAND_ERROR_SCHEMA;
 use crate::render::{OutputStatus, eprint_field, eprint_status, sanitize_terminal_display};
 
 #[derive(Debug, Error)]
+#[error("{0}")]
+pub struct UsageError(pub String);
+
+#[derive(Debug, Error)]
+#[error("{0}")]
+pub struct UnsupportedOutput(pub String);
+
+#[derive(Debug, Error)]
 pub enum TunnelLifecycleError {
     #[error("Tunnel lifecycle schema {actual} is incompatible with supported major {supported}")]
     IncompatibleSchema { supported: u64, actual: u64 },
@@ -219,6 +227,19 @@ impl UpdateError {
 }
 
 pub fn error_hint(err: &anyhow::Error) -> Option<&str> {
+    if let Some(error) = err.downcast_ref::<crate::credentials::CredentialError>() {
+        return Some(match error {
+            crate::credentials::CredentialError::Missing => {
+                "Run hooklistener login, then hooklistener org list and hooklistener org use <id>. In CI set HOOKLISTENER_TOKEN and HOOKLISTENER_ORG."
+            }
+            crate::credentials::CredentialError::Expired => {
+                "Run hooklistener login or set HOOKLISTENER_TOKEN and HOOKLISTENER_ORG in CI."
+            }
+            crate::credentials::CredentialError::Refresh(_) => {
+                "Retry when online. Use hooklistener login --force to replace the saved session."
+            }
+        });
+    }
     if let Some(e) = err.downcast_ref::<TunnelLifecycleError>() {
         return e.hint();
     }
@@ -263,6 +284,15 @@ pub fn error_hint(err: &anyhow::Error) -> Option<&str> {
 }
 
 pub fn error_code(err: &anyhow::Error) -> String {
+    if err.is::<crate::credentials::CredentialError>() {
+        return "authentication_required".into();
+    }
+    if err.is::<UnsupportedOutput>() {
+        return "unsupported_output_mode".into();
+    }
+    if err.is::<UsageError>() {
+        return "usage_error".into();
+    }
     if let Some(error) = err.downcast_ref::<TunnelLifecycleError>() {
         error.code().to_string()
     } else if let Some(error) = err.downcast_ref::<crate::target_policy::TargetPolicyError>() {
@@ -281,8 +311,6 @@ pub fn error_code(err: &anyhow::Error) -> String {
         let message = err.to_string();
         if message.contains("Confirmation required") {
             "confirmation_required".to_string()
-        } else if message.contains("does not support --json") {
-            "unsupported_output_mode".to_string()
         } else if message.contains("Session expired") || message.contains("No access token") {
             "authentication_required".to_string()
         } else if message.contains("No organization selected") {
@@ -294,6 +322,9 @@ pub fn error_code(err: &anyhow::Error) -> String {
 }
 
 pub fn command_exit_code(err: &anyhow::Error) -> i32 {
+    if err.is::<UsageError>() {
+        return 2;
+    }
     if err.downcast_ref::<EmailWaitTimeout>().is_some() {
         return EXIT_EMAIL_WAIT_TIMEOUT;
     }
@@ -351,12 +382,8 @@ pub fn json_error_receipt(err: &anyhow::Error) -> serde_json::Value {
 
 pub fn display_error(err: &anyhow::Error, json: bool) {
     if json {
-        match serde_json::to_string(&json_error_receipt(err)) {
-            Ok(receipt) => println!("{receipt}"),
-            Err(_) => println!(
-                r#"{{"$schema":"hooklistener.cli.error/1","schema_version":1,"type":"error","ok":false,"error":{{"code":"serialization_error","message":"Failed to serialize the command error."}}}}"#
-            ),
-        }
+        // A broken error channel must preserve the original command exit code.
+        let _ = crate::render::print_json_line(&json_error_receipt(err));
         return;
     }
 

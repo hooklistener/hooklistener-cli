@@ -94,7 +94,7 @@ pub async fn execute(action: ShareAction, json: bool, yes: bool) -> Result<Contr
                 }))?;
             } else {
                 print_status(OutputStatus::Ok, "SHARE LINK CREATED");
-                println!();
+                outln!();
                 print_field(
                     "SHARE TOKEN",
                     sanitize_terminal(&shared.share_token, TerminalTextLayout::Inline),
@@ -152,7 +152,7 @@ pub async fn execute(action: ShareAction, json: bool, yes: bool) -> Result<Contr
                 // Check if it's a protected share
                 if data.get("protected").and_then(|v| v.as_bool()) == Some(true) {
                     print_status(OutputStatus::Info, "PROTECTED SHARE");
-                    println!();
+                    outln!();
                     if let Some(expires) = data.get("expires_at").and_then(|v| v.as_str()) {
                         print_field(
                             "EXPIRES AT",
@@ -234,7 +234,7 @@ pub fn print_shared_requests(shares: &[api::SharedRequestSummary]) {
             .into_owned(),
         ]);
     }
-    println!("{table}");
+    outln!("{table}");
 }
 
 pub fn print_shared_request_full(data: &serde_json::Value) {
@@ -255,7 +255,7 @@ pub fn print_shared_request_full(data: &serde_json::Value) {
     }
 
     if let Some(request) = data.get("debug_request") {
-        println!();
+        outln!();
         print_section("DEBUG REQUEST");
         if let Some(id) = request.get("id").and_then(|v| v.as_str()) {
             print_field("ID", sanitize_terminal(id, TerminalTextLayout::Inline));
@@ -285,11 +285,11 @@ pub fn print_shared_request_full(data: &serde_json::Value) {
         if let Some(headers) = request.get("headers").and_then(|v| v.as_object())
             && !headers.is_empty()
         {
-            println!();
+            outln!();
             print_section("HEADERS");
             for (key, value) in headers {
                 let value = value.to_string();
-                println!(
+                outln!(
                     "  {}: {}",
                     sanitize_terminal(key, TerminalTextLayout::Inline).dim(),
                     sanitize_terminal(&value, TerminalTextLayout::Inline)
@@ -304,7 +304,7 @@ pub fn print_shared_request_full(data: &serde_json::Value) {
         if let Some(body) = body
             && !body.is_empty()
         {
-            println!();
+            outln!();
             print_body_section("BODY", Some(body));
         }
     }
@@ -312,7 +312,7 @@ pub fn print_shared_request_full(data: &serde_json::Value) {
     if let Some(forwards) = data.get("forwards").and_then(|v| v.as_array())
         && !forwards.is_empty()
     {
-        println!();
+        outln!();
         print_section("FORWARDS");
         for fwd in forwards {
             let target = fwd
@@ -331,7 +331,7 @@ pub fn print_shared_request_full(data: &serde_json::Value) {
                 .and_then(|v| v.as_u64())
                 .map(|ms| format!("{}ms", ms))
                 .unwrap_or_else(|| "-".to_string());
-            println!(
+            outln!(
                 "  {} {} → {} ({})",
                 sanitize_terminal(method, TerminalTextLayout::Inline).bold(),
                 status,

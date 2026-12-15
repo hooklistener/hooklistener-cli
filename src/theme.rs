@@ -11,9 +11,9 @@ pub const MUTED: Color = Color::Reset;
 pub const TEXT: Color = Color::Reset;
 pub const ACCENT: Color = Color::Yellow;
 
-pub const STRUCTURE: Color = PRIMARY;
+pub const STRUCTURE: Color = MUTED;
 pub const KEY: Color = SECONDARY;
-pub const STRING: Color = SUCCESS;
+pub const STRING: Color = TEXT;
 pub const NUMBER: Color = PRIMARY;
 pub const KEYWORD: Color = SECONDARY;
 pub const PUNCTUATION: Color = MUTED;

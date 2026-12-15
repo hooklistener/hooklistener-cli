@@ -1,6 +1,5 @@
 ---
-source: src/main.rs
-assertion_line: 4911
+source: src/tests.rs
 expression: output
 ---
 ORG LIST
@@ -16,8 +15,7 @@ ENDPOINT LIST
 ┌────────┬─────────────────┬────────┬─────────────────────────────────┬────────┐
 │ ID     ┆ SLUG            ┆ STATUS ┆ WEBHOOK URL                     ┆ NAME   │
 ╞════════╪═════════════════╪════════╪═════════════════════════════════╪════════╡
-│ ep_123 ┆ github-webhooks ┆ active ┆ https://hooks.example.dev/githu ┆ GitHub │
-│        ┆                 ┆        ┆ b-webhooks                      ┆        │
+│ ep_123 ┆ github-webhooks ┆ active ┆ https://hooks.e…github-webhooks ┆ GitHub │
 └────────┴─────────────────┴────────┴─────────────────────────────────┴────────┘
 
 
@@ -30,13 +28,12 @@ ENDPOINT REQUEST LIST
 
 
 REQUEST FORWARDS
-┌─────────┬────────┬────────┬──────────┬────────────────────────────────┐
-│ ID      ┆ METHOD ┆ STATUS ┆ DURATION ┆ TARGET                         │
-╞═════════╪════════╪════════╪══════════╪════════════════════════════════╡
-│ fwd_123 ┆ POST   ┆ 200    ┆ 42ms     ┆ http://localhost:3000/webhooks │
-│ fwd_456 ┆ POST   ┆ -      ┆ -        ┆ http://localhost:3001/webhooks │
-│         ┆        ┆        ┆          ┆   [ERR] connection refused     │
-└─────────┴────────┴────────┴──────────┴────────────────────────────────┘
+┌─────────┬────────┬────────┬──────────┬───────────────────────────────────────┐
+│ ID      ┆ METHOD ┆ STATUS ┆ DURATION ┆ TARGET                                │
+╞═════════╪════════╪════════╪══════════╪═══════════════════════════════════════╡
+│ fwd_123 ┆ POST   ┆ 200    ┆ 42ms     ┆ http://localhost:3000/webhooks        │
+│ fwd_456 ┆ POST   ┆ -      ┆ -        ┆ http://localhost:3…connection refused │
+└─────────┴────────┴────────┴──────────┴───────────────────────────────────────┘
 
 
 STATIC TUNNEL LIST
@@ -59,8 +56,7 @@ SHARE LIST
 ┌─────────┬────────────────────┬──────┬───────┬───────────┬────────────────────┐
 │ ID      ┆ TOKEN              ┆ FWDS ┆ VIEWS ┆ PROTECTED ┆ EXPIRES AT         │
 ╞═════════╪════════════════════╪══════╪═══════╪═══════════╪════════════════════╡
-│ shr_123 ┆ share_abcdef123456 ┆ yes  ┆ 14    ┆ no        ┆ 2026-06-05T12:00:0 │
-│         ┆                    ┆      ┆       ┆           ┆ 0Z                 │
+│ shr_123 ┆ share_abcdef123456 ┆ yes  ┆ 14    ┆ no        ┆ 2026-06-0…2:00:00Z │
 └─────────┴────────────────────┴──────┴───────┴───────────┴────────────────────┘
 
 

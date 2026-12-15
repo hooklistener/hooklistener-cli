@@ -30,13 +30,32 @@ pub enum ConfigKey {
     SelectedOrganizationId,
 }
 
+pub(super) fn print_scope(scope: &credentials::OrganizationScope, config: &config::Config) {
+    print_field(
+        "EFFECTIVE ORG",
+        sanitize_terminal_display(scope.id.as_deref().unwrap_or("(none)")),
+    );
+    print_field("ORG SOURCE", scope.source);
+    if scope.id != config.selected_organization_id {
+        print_field(
+            "SAVED DEFAULT",
+            sanitize_terminal_display(
+                config
+                    .selected_organization_id
+                    .as_deref()
+                    .unwrap_or("(none)"),
+            ),
+        );
+    }
+}
+
 pub async fn execute(action: ConfigAction, json: bool) -> Result<()> {
     match action {
         ConfigAction::Show => {
             let config = config::Config::load()?;
             let config_path = config::Config::config_path()?;
             let env_token = credentials::env_access_token().is_some();
-            let organization_id = credentials::resolve_tunnel_org(None, &config);
+            let scope = credentials::organization_scope(None, &config);
             if json {
                 let token_status = if env_token {
                     "environment"
@@ -54,14 +73,16 @@ pub async fn execute(action: ConfigAction, json: bool) -> Result<()> {
                         "present": env_token || config.access_token.is_some(),
                         "status": token_status
                     },
-                    "organization_id": organization_id
+                    "organization_id": scope.id,
+                    "organization_source": scope.source,
+                    "saved_organization_id": config.selected_organization_id
                 }))?;
             } else {
                 print_field(
                     "CONFIG FILE",
                     sanitize_terminal_display(config_path.display()),
                 );
-                println!();
+                outln!();
                 if env_token {
                     print_field(
                         "TOKEN",
@@ -79,15 +100,18 @@ pub async fn execute(action: ConfigAction, json: bool) -> Result<()> {
                         None => print_field("TOKEN", "(none)".dim()),
                     }
                 }
-                match &organization_id {
-                    Some(org_id) => print_field("ORGANIZATION", sanitize_terminal_display(org_id)),
-                    None => print_field("ORGANIZATION", "(none)".dim()),
-                }
+                print_scope(&scope, &config);
             }
         }
         ConfigAction::Set { key, value } => match key {
             ConfigKey::SelectedOrganizationId => {
                 let mut config = config::Config::load()?;
+                if value.trim().is_empty() {
+                    return Err(crate::errors::UsageError(
+                        "Supply an organization ID or 'none'.".into(),
+                    )
+                    .into());
+                }
                 if value == "none" {
                     config.selected_organization_id = None;
                     config.save()?;
@@ -135,6 +159,9 @@ pub async fn execute(action: ConfigAction, json: bool) -> Result<()> {
                             ],
                         );
                     }
+                }
+                if !json {
+                    print_scope(&credentials::organization_scope(None, &config), &config);
                 }
             }
         },

@@ -119,7 +119,7 @@ pub async fn execute(action: StaticTunnelAction, json: bool, yes: bool) -> Resul
                 }))?;
             } else {
                 print_status(OutputStatus::Ok, "STATIC TUNNEL DELETED");
-                println!();
+                outln!();
                 print_field("SLUG/ID", sanitize_terminal_display(&static_tunnel_id));
                 print_field(
                     "ORGANIZATION",
@@ -209,12 +209,12 @@ fn print_static_tunnels(response: &api::StaticTunnelsResponse, org: Option<&str>
                     .map_or_else(|| "-".into(), |n| n.to_string()),
             ]);
         }
-        println!("{table}");
+        outln!("{table}");
         if response.static_tunnels.iter().any(|t| {
             t.buffered_count.is_some_and(|n| n > 0)
                 || t.offline_behavior.as_deref() == Some("buffer")
         }) {
-            println!(
+            outln!(
                 "Queued requests replay on reconnect. Use --no-replay-buffered to leave them queued."
             );
         }

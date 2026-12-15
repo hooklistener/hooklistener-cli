@@ -1,0 +1,36 @@
+---
+source: src/ui.rs
+expression: snapshot
+---
+
+  hooklistener  /  tunnel  static                                                                ● connected  00:02:05
+  https://plant-07.hook.events → http://localhost:8080
+
+    UTC       Status  Method  Path                                ms   │   Info    Headers    Body   ▸Response
+  ▸ 00:00:16  503     POST    /webhooks/stripe/invoice.paid     1240   │
+    00:00:12  202     POST    /webhooks/stripe/charge.succeeded   37   │  503 Service Unavailable              1240 ms
+    00:00:08  503     POST    /webhooks/stripe/invoice.paid     1202   │  POST /webhooks/stripe/invoice.paid
+    00:00:04  200     GET     /health                              4   │  req-0005                        00:00:16 UTC
+    00:00:00  200     POST    /webhooks/stripe/invoice.paid       62   │
+                                                                       │  Response headers (3)
+                                                                       │  content-type    application/json
+                                                                       │  retry-after     60
+                                                                       │  x-request-id    req-0005
+                                                                       │
+                                                                       │  Response body · Preview
+                                                                       │  {
+                                                                       │    "error": "billing_queue_unavailable",
+                                                                       │    "message": "Invoice queue is full",
+                                                                       │    "request_id": "req-0005",
+                                                                       │    "retry_after": 60
+                                                                       │  }
+                                                                       │
+                                                                       │
+                                                                       │
+                                                                       │
+                                                                       │
+                                                                       │
+                                                                       │  Same route   ▸503   503   200
+                                                                                                            Avg 509 ms
+  Total 5  2xx 3  3xx 0  4xx 0  5xx 2  Net errors 0                                              1 / 5   Follow Paused
+  ↑↓ Move    ←→ Tabs    [ ] Same route    D Full details    Esc List    A Menu    / Filter    ? Help    Q Quit

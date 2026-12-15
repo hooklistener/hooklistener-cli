@@ -46,6 +46,10 @@ impl TargetPolicyError {
         }
     }
 
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
     pub fn code(&self) -> &'static str {
         self.code
     }
@@ -60,11 +64,12 @@ impl fmt::Display for TargetPolicyError {
 impl std::error::Error for TargetPolicyError {}
 
 impl TargetPolicy {
-    pub async fn resolve(
+    /// Syntax and literal addresses can be checked without blocking the editor on DNS.
+    fn parse(
         raw: &str,
         allow_non_loopback: bool,
         insecure_tls: bool,
-    ) -> Result<Self, TargetPolicyError> {
+    ) -> Result<(Url, String, u16), TargetPolicyError> {
         let url = Url::parse(raw).map_err(|error| {
             TargetPolicyError::new("target_url_invalid", format!("Invalid target URL: {error}"))
         })?;
@@ -125,6 +130,28 @@ impl TargetPolicy {
             ));
         }
 
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            check_address(ip, allow_non_loopback)?;
+        }
+        Ok((url, host, port))
+    }
+
+    pub fn validate_manual(raw: &str) -> Result<(), TargetPolicyError> {
+        Self::parse(raw, false, false).map(|_| ())
+    }
+
+    /// Build a copyable URL from a listener target already approved at activation.
+    pub fn listener_url(raw: &str, path: &str) -> Result<Url, TargetPolicyError> {
+        let (url, _, _) = Self::parse(raw, true, false)?;
+        Self::join_path(&url, path, None)
+    }
+
+    pub async fn resolve(
+        raw: &str,
+        allow_non_loopback: bool,
+        insecure_tls: bool,
+    ) -> Result<Self, TargetPolicyError> {
+        let (url, host, port) = Self::parse(raw, allow_non_loopback, insecure_tls)?;
         let resolved = tokio::net::lookup_host((host.as_str(), port))
             .await
             .map_err(|error| {
@@ -147,25 +174,8 @@ impl TargetPolicy {
             ));
         }
 
-        if !allow_non_loopback
-            && pinned_addresses
-                .iter()
-                .any(|address| !address.ip().is_loopback())
-        {
-            return Err(TargetPolicyError::new(
-                "target_non_loopback_requires_scope",
-                "Non-loopback targets require --allow-non-loopback",
-            ));
-        }
-
-        if pinned_addresses
-            .iter()
-            .any(|address| forbidden_address(address.ip()))
-        {
-            return Err(TargetPolicyError::new(
-                "target_address_forbidden",
-                "Target resolved to an unspecified, multicast, or broadcast address",
-            ));
+        for address in &pinned_addresses {
+            check_address(address.ip(), allow_non_loopback)?;
         }
 
         Ok(Self {
@@ -203,8 +213,16 @@ impl TargetPolicy {
         request_path: &str,
         query: Option<&str>,
     ) -> Result<Url, TargetPolicyError> {
-        let mut target = self.url.clone();
-        let base_path = self.url.path().trim_end_matches('/');
+        Self::join_path(&self.url, request_path, query)
+    }
+
+    fn join_path(
+        url: &Url,
+        request_path: &str,
+        query: Option<&str>,
+    ) -> Result<Url, TargetPolicyError> {
+        let mut target = url.clone();
+        let base_path = url.path().trim_end_matches('/');
         let request_path = request_path.trim_start_matches('/');
         let combined = if request_path.is_empty() {
             normalized_path(base_path)
@@ -361,6 +379,22 @@ fn hex_value(byte: u8) -> Option<u8> {
     char::from(byte)
         .to_digit(16)
         .and_then(|digit| u8::try_from(digit).ok())
+}
+
+fn check_address(ip: IpAddr, allow_non_loopback: bool) -> Result<(), TargetPolicyError> {
+    if !allow_non_loopback && !ip.is_loopback() {
+        return Err(TargetPolicyError::new(
+            "target_non_loopback_requires_scope",
+            "Non-loopback targets require --allow-non-loopback",
+        ));
+    }
+    if forbidden_address(ip) {
+        return Err(TargetPolicyError::new(
+            "target_address_forbidden",
+            "Target resolved to an unspecified, multicast, or broadcast address",
+        ));
+    }
+    Ok(())
 }
 
 fn forbidden_address(address: IpAddr) -> bool {

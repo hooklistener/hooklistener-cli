@@ -1,17 +1,19 @@
-use crate::api::ApiClient;
 use crate::config::Config;
+use crate::detail::Document;
+use crate::history::Matches;
 use crate::models::{ForwardResponse, WebhookRequest};
 use crate::syntax::JsonHighlighter;
+use crate::target_policy::TargetPolicy;
 use crate::tunnel::TunnelReplayRequest;
-use crate::tunnel::is_untrusted_proxy_header;
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::text::Span;
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use unicode_segmentation::UnicodeSegmentation;
 
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -35,25 +37,9 @@ fn format_path_with_query(path: &str, query_string: &str) -> String {
     }
 }
 
-#[cfg(any(not(windows), test))]
-fn posix_shell_quote(argument: &str) -> String {
-    format!("'{}'", argument.replace('\'', "'\\''"))
-}
-
-#[cfg(any(windows, test))]
-fn powershell_quote(argument: &str) -> String {
-    format!("'{}'", argument.replace('\'', "''"))
-}
-
-#[cfg(not(windows))]
-fn shell_quote(argument: &str) -> String {
-    posix_shell_quote(argument)
-}
-
-#[cfg(windows)]
-fn shell_quote(argument: &str) -> String {
-    powershell_quote(argument)
-}
+#[cfg(test)]
+use crate::cli::powershell_quote;
+use crate::cli::shell_quote;
 
 #[cfg(not(windows))]
 const SHELL_LINE_CONTINUATION: &str = " \\\n";
@@ -101,19 +87,35 @@ impl FeedbackMessage {
     }
 }
 
+#[derive(Debug)]
+pub struct ListeningActivity {
+    pub received_at: std::time::Instant,
+    pub delivery: Option<Delivery>,
+}
+
+#[derive(Debug)]
+pub struct Delivery {
+    pub target: String,
+    pub status: Option<u16>,
+    pub error: Option<String>,
+    pub duration_ms: u64,
+}
+
 #[derive(Default)]
 pub struct ListeningStats {
     pub total_requests: u64,
     pub successful_forwards: u64,
+    pub redirects: u64,
     pub failed_forwards: u64,
 }
 
 #[derive(Default, Debug)]
 pub struct TunnelStats {
     pub total: u64,
-    pub success: u64,
+    pub responses: u64,
     pub failed: u64,
     pub status_2xx: u64,
+    pub status_3xx: u64,
     pub status_4xx: u64,
     pub status_5xx: u64,
     pub total_duration_ms: u64,
@@ -121,11 +123,12 @@ pub struct TunnelStats {
 
 impl TunnelStats {
     pub fn record_response(&mut self, status: u16, duration_ms: u64) {
-        self.success += 1;
+        self.responses += 1;
         self.total_duration_ms += duration_ms;
 
         match status {
             200..=299 => self.status_2xx += 1,
+            300..=399 => self.status_3xx += 1,
             400..=499 => self.status_4xx += 1,
             500..=599 => self.status_5xx += 1,
             _ => {}
@@ -144,7 +147,8 @@ pub struct TunnelRequest {
     pub path: String,
     pub received_at: std::time::Instant,
     pub status: Option<u16>,
-    pub completed_at: Option<std::time::Instant>,
+    pub captured_at: chrono::DateTime<chrono::Utc>,
+    pub duration_ms: Option<u64>,
     pub error: Option<String>,
     pub headers: HashMap<String, String>,
     pub body: Option<String>,
@@ -152,6 +156,13 @@ pub struct TunnelRequest {
     pub response_headers: Option<HashMap<String, String>>,
     pub response_body: Option<String>,
     pub pinned: bool,
+}
+
+impl TunnelRequest {
+    /// Query values vary per delivery. Route navigation stays on the same HTTP method and path.
+    pub fn same_route(&self, other: &Self) -> bool {
+        self.method == other.method && self.path == other.path
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -163,10 +174,26 @@ pub struct TunnelResponseData {
     pub error: Option<String>,
 }
 
+impl TunnelResponseData {
+    pub fn status_text(&self) -> String {
+        match (self.status, &self.error) {
+            (Some(code), _) => code.to_string(),
+            (None, Some(_)) => "Failed".into(),
+            (None, None) => "Pending".into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum DetailReturnTarget {
     Listening,
     Tunneling,
+}
+
+fn backspace(text: &mut String) {
+    if let Some((index, _)) = text.grapheme_indices(true).next_back() {
+        text.truncate(index);
+    }
 }
 
 pub fn truncate_body(body: Option<String>) -> Option<String> {
@@ -187,78 +214,88 @@ pub fn truncate_body(body: Option<String>) -> Option<String> {
     })
 }
 
-const VIEWPORT_LINES: usize = 20;
-const DEFAULT_DETAIL_CONTENT_WIDTH: usize = 100;
-
 fn chars_equal_ignore_case(left: char, right: char) -> bool {
-    left.to_lowercase().eq(right.to_lowercase())
+    left == right || left.to_lowercase().eq(right.to_lowercase())
 }
 
 fn fuzzy_match_indices(text: &str, query: &str) -> Option<Vec<usize>> {
-    let query_chars: Vec<char> = query.chars().collect();
-    if query_chars.is_empty() {
-        return Some(Vec::new());
-    }
-
-    let mut matched_indices = Vec::with_capacity(query_chars.len());
-    let mut query_index = 0;
-
-    for (candidate_index, candidate) in text.chars().enumerate() {
-        if !chars_equal_ignore_case(candidate, query_chars[query_index]) {
-            continue;
-        }
-
-        matched_indices.push(candidate_index);
-        query_index += 1;
-        if query_index == query_chars.len() {
-            return Some(matched_indices);
-        }
-    }
-
-    None
+    let mut chars = text.chars().enumerate();
+    query
+        .chars()
+        .map(|q| {
+            chars
+                .find(|(_, c)| chars_equal_ignore_case(*c, q))
+                .map(|(i, _)| i)
+        })
+        .collect()
 }
 
-fn exact_match_indices(text: &str, query: &str) -> Option<Vec<usize>> {
-    let text_chars: Vec<char> = text.chars().collect();
-    let query_chars: Vec<char> = query.chars().collect();
-    if query_chars.is_empty() {
-        return Some(Vec::new());
-    }
-    if query_chars.len() > text_chars.len() {
-        return None;
-    }
-
-    let mut matched = vec![false; text_chars.len()];
-    let mut found = false;
-    for start in 0..=text_chars.len() - query_chars.len() {
-        if text_chars[start..start + query_chars.len()]
-            .iter()
-            .zip(&query_chars)
-            .all(|(&candidate, &expected)| chars_equal_ignore_case(candidate, expected))
-        {
-            matched[start..start + query_chars.len()].fill(true);
-            found = true;
-        }
-    }
-
-    found.then(|| {
-        matched
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, is_match)| is_match.then_some(index))
-            .collect()
-    })
+fn fuzzy_matches(text: &str, query: &str) -> bool {
+    let mut chars = text.chars();
+    query
+        .chars()
+        .all(|q| chars.any(|c| chars_equal_ignore_case(c, q)))
 }
 
-pub(crate) fn fuzzy_matches(text: &str, query: &str) -> bool {
-    fuzzy_match_indices(text, query).is_some()
+// KMP keeps pasted patterns linear, including overlapping matches in long,
+// repetitive lines. Indices refer to the original text, even for Unicode.
+struct ExactPattern {
+    chars: Vec<char>,
+    prefix: Vec<usize>,
+}
+
+impl ExactPattern {
+    fn new(query: &str) -> Self {
+        let chars: Vec<_> = query.chars().collect();
+        let mut pattern = Self {
+            prefix: vec![0; chars.len()],
+            chars,
+        };
+        for i in 1..pattern.chars.len() {
+            pattern.prefix[i] = pattern.advance(pattern.prefix[i - 1], pattern.chars[i]);
+        }
+        pattern
+    }
+
+    fn advance(&self, mut n: usize, c: char) -> usize {
+        while n > 0 && !chars_equal_ignore_case(self.chars[n], c) {
+            n = self.prefix[n - 1];
+        }
+        n + usize::from(chars_equal_ignore_case(self.chars[n], c))
+    }
+
+    fn ends<'a>(&'a self, text: &'a str) -> impl Iterator<Item = usize> + 'a {
+        let mut n = 0;
+        text.chars().enumerate().filter_map(move |(i, c)| {
+            if self.chars.is_empty() {
+                return None;
+            }
+            n = self.advance(n, c);
+            if n == self.chars.len() {
+                n = self.prefix[n - 1];
+                Some(i + 1)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn indices(&self, text: &str) -> Vec<usize> {
+        let mut indices = Vec::new();
+        let mut previous = 0;
+        for end in self.ends(text) {
+            indices.extend(previous.max(end - self.chars.len())..end);
+            previous = end;
+        }
+        indices
+    }
 }
 
 pub(crate) fn detail_match_indices(text: &str, query: &str, fuzzy: bool) -> Vec<usize> {
     if fuzzy {
         fuzzy_match_indices(text, query).unwrap_or_default()
     } else {
-        exact_match_indices(text, query).unwrap_or_default()
+        ExactPattern::new(query).indices(text)
     }
 }
 
@@ -296,83 +333,6 @@ fn parse_query_string(query_string: &str) -> HashMap<String, String> {
     }
 }
 
-/// Compute the maximum scroll offset for a text body given a fixed viewport.
-fn max_body_scroll(text: &str, width: usize) -> usize {
-    let display_text = JsonHighlighter::format_json_for_display(text);
-    let line_count = display_text
-        .lines()
-        .map(|line| visual_line_count(line, width, 2))
-        .sum::<usize>()
-        .max(1);
-    line_count.saturating_sub(VIEWPORT_LINES)
-}
-
-fn max_headers_scroll(headers: &HashMap<String, String>, width: usize) -> usize {
-    let entry_bound = headers.len().saturating_sub(1);
-    let visual_bound = sorted_headers(headers)
-        .into_iter()
-        .map(|(key, value)| header_visual_line_count(key, value, width))
-        .sum::<usize>()
-        .saturating_sub(VIEWPORT_LINES);
-
-    entry_bound.max(visual_bound)
-}
-
-fn visual_line_count(text: &str, width: usize, continuation_indent: usize) -> usize {
-    let width = width.max(1);
-    let indent = continuation_indent.min(width.saturating_sub(1));
-    let mut count = 1;
-    let mut current_width = 0;
-
-    for ch in text.chars() {
-        let ch_width = Span::raw(ch.to_string()).width().max(1);
-        if current_width > 0 && current_width + ch_width > width {
-            count += 1;
-            current_width = indent;
-        }
-        current_width += ch_width;
-    }
-
-    count
-}
-
-pub(crate) fn detail_label_width(total_width: usize, preferred_width: usize) -> usize {
-    total_width.saturating_sub(22).min(preferred_width).max(1)
-}
-
-pub(crate) fn detail_value_width(total_width: usize, label_width: usize) -> usize {
-    total_width
-        .saturating_sub(label_width)
-        .saturating_sub(2)
-        .max(1)
-}
-
-fn header_visual_line_count(key: &str, value: &str, width: usize) -> usize {
-    let key_width = detail_label_width(width, 28);
-    let value_width = detail_value_width(width, key_width);
-    visual_line_count(key, key_width, 0).max(visual_line_count(value, value_width, 0))
-}
-
-fn body_line_scroll_offset(text: &str, line_index: usize, width: usize) -> usize {
-    JsonHighlighter::format_json_for_display(text)
-        .lines()
-        .take(line_index)
-        .map(|line| visual_line_count(line, width, 2))
-        .sum()
-}
-
-fn header_scroll_offset(
-    headers: &HashMap<String, String>,
-    header_index: usize,
-    width: usize,
-) -> usize {
-    sorted_headers(headers)
-        .into_iter()
-        .take(header_index)
-        .map(|(key, value)| header_visual_line_count(key, value, width))
-        .sum()
-}
-
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum DetailSearchTarget {
     Info(usize),
@@ -389,16 +349,34 @@ pub struct App {
     pub selected_request_index: usize,
     pub selected_request: Option<WebhookRequest>,
     pub forward_url_input: String,
+    attempted_forward: Option<(String, String)>,
+    last_forward: Option<(String, String)>,
+    pub help_open: bool,
+    pub help_scroll: std::cell::Cell<usize>,
     pub forward_result: Option<ForwardResponse>,
     pub current_tab: usize,
-    pub headers_scroll_offset: usize,
-    pub body_scroll_offset: usize,
+    pub detail_scroll: usize,
+    detail_at_end: bool,
+    document: RefCell<Document>,
+    viewport_height: usize,
     pub should_quit: bool,
     pub loading_frame: usize,
     pub logo_frame: Option<String>,
+    pub logo_visible: std::cell::Cell<bool>,
 
     // Listening mode state (debug endpoints)
     pub listening_requests: VecDeque<WebhookRequest>,
+    pub listening_activity: HashMap<String, ListeningActivity>,
+    // Only the open detail can outlive the history entry that supplied it.
+    expired_delivery: Option<Delivery>,
+    pub listening_follow: bool,
+    listener_matches: RefCell<Matches>,
+    tunnel_matches: RefCell<Matches>,
+    saved_filter: String,
+    saved_filter_selection: Option<String>,
+    pub skipped_events: usize,
+    pub history_warning: bool,
+    pub tunnel_selection_lost: bool,
     pub listening_stats: ListeningStats,
     pub listening_connected: bool,
     pub listening_error: Option<String>,
@@ -414,10 +392,10 @@ pub struct App {
     pub tunnel_stats: TunnelStats,
     pub tunnel_selected_index: usize,
     pub tunnel_expanded_request_id: Option<String>,
+    pub tunnel_preview_tab: usize,
+    pub split_available: bool,
     pub detail_return_state: Option<DetailReturnTarget>,
     pub selected_tunnel_response: Option<TunnelResponseData>,
-    pub response_headers_scroll_offset: usize,
-    pub response_scroll_offset: usize,
     pub guest_route_id: Option<uuid::Uuid>,
     pub guest_named: bool,
     pub static_route_settings: Option<crate::tunnel::SessionSettings>,
@@ -472,14 +450,31 @@ impl App {
             selected_request_index: 0,
             selected_request: None,
             forward_url_input: String::new(),
+            attempted_forward: None,
+            last_forward: None,
+            help_open: false,
+            help_scroll: std::cell::Cell::new(0),
             forward_result: None,
             current_tab: 0,
-            headers_scroll_offset: 0,
-            body_scroll_offset: 0,
+            detail_scroll: 0,
+            detail_at_end: false,
+            document: RefCell::default(),
+            viewport_height: 16,
             should_quit: false,
             loading_frame: 0,
             logo_frame: None,
+            logo_visible: std::cell::Cell::new(false),
             listening_requests: VecDeque::new(),
+            listening_activity: HashMap::new(),
+            expired_delivery: None,
+            listening_follow: true,
+            listener_matches: RefCell::default(),
+            tunnel_matches: RefCell::default(),
+            saved_filter: String::new(),
+            saved_filter_selection: None,
+            skipped_events: 0,
+            history_warning: false,
+            tunnel_selection_lost: false,
             listening_stats: ListeningStats::default(),
             listening_connected: false,
             listening_error: None,
@@ -493,10 +488,10 @@ impl App {
             tunnel_stats: TunnelStats::default(),
             tunnel_selected_index: 0,
             tunnel_expanded_request_id: None,
+            tunnel_preview_tab: 3,
+            split_available: false,
             detail_return_state: None,
             selected_tunnel_response: None,
-            response_headers_scroll_offset: 0,
-            response_scroll_offset: 0,
             guest_route_id: None,
             guest_named: false,
             static_route_settings: None,
@@ -525,7 +520,7 @@ impl App {
             detail_search_match_index: 0,
             detail_search_saved_match_index: 0,
             detail_search_is_fuzzy: false,
-            detail_content_width: DEFAULT_DETAIL_CONTENT_WIDTH,
+            detail_content_width: 76,
         }
     }
 
@@ -541,34 +536,49 @@ impl App {
     }
 
     /// Return the body text of the currently selected request (full body or preview).
-    fn selected_body_text(&self) -> Option<&str> {
+    pub(crate) fn selected_body_text(&self) -> Option<&str> {
         self.selected_request
             .as_ref()
             .and_then(|r| r.body.as_deref().or(r.body_preview.as_deref()))
     }
 
-    /// Return the response body text from the selected tunnel response.
-    fn response_body_text(&self) -> Option<&str> {
-        self.selected_tunnel_response
-            .as_ref()
-            .and_then(|r| r.body.as_deref())
+    pub fn document(&self, width: usize) -> std::cell::Ref<'_, Document> {
+        let width = width.max(1);
+        if !self.document.borrow().current(self, width) {
+            self.document.replace(Document::build(self, width));
+        }
+        let active = self.active_detail_search_match();
+        if self.document.borrow().active != active {
+            self.document.borrow_mut().activate(active);
+        }
+        self.document.borrow()
     }
 
-    /// Maximum scroll offset for response headers in the Response tab.
-    /// Use a conservative bound (`len - 1`) so tiny terminals can still
-    /// navigate to the final headers even when the rendered viewport shrinks.
-    fn max_response_headers_scroll(&self) -> usize {
-        self.selected_tunnel_response
-            .as_ref()
-            .map(|r| max_headers_scroll(&r.headers, self.detail_content_width))
-            .unwrap_or(0)
+    fn max_scroll(&self) -> usize {
+        self.document(self.detail_content_width)
+            .lines
+            .len()
+            .saturating_sub(self.viewport_height)
     }
 
     fn reset_detail_scroll(&mut self) {
-        self.headers_scroll_offset = 0;
-        self.body_scroll_offset = 0;
-        self.response_headers_scroll_offset = 0;
-        self.response_scroll_offset = 0;
+        self.detail_scroll = 0;
+        self.detail_at_end = false;
+    }
+
+    fn scroll(&mut self, key: KeyCode) {
+        let step = self.viewport_height.saturating_sub(1).max(1);
+        self.detail_scroll = match key {
+            KeyCode::Up | KeyCode::Char('k') => self.detail_scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => self.detail_scroll + 1,
+            KeyCode::PageUp => self.detail_scroll.saturating_sub(step),
+            KeyCode::PageDown => self.detail_scroll + step,
+            KeyCode::Home => 0,
+            KeyCode::End => usize::MAX,
+            _ => return,
+        }
+        .min(self.max_scroll());
+        self.detail_at_end = key == KeyCode::End;
     }
 
     pub(crate) fn detail_search_text(&self) -> &str {
@@ -606,14 +616,63 @@ impl App {
         self.detail_search_is_fuzzy
     }
 
-    pub fn set_detail_content_width(&mut self, width: usize) {
-        let width = width.max(1);
-        if self.detail_content_width == width {
+    pub fn has_live_clock(&self) -> bool {
+        match self.state {
+            AppState::Tunneling => {
+                self.guest_expires_at.is_some()
+                    || (self.tunnel_connected && self.tunnel_connected_at.is_some())
+                    || self
+                        .selected_tunnel_request()
+                        .is_some_and(|r| r.status.is_none() && r.error.is_none())
+            }
+            AppState::Listening => self
+                .selected_listener_id()
+                .and_then(|id| self.listening_activity.get(&id))
+                .is_some_and(|a| a.delivery.is_none()),
+            _ => false,
+        }
+    }
+
+    pub fn split_open(&self) -> bool {
+        self.split_available && self.tunnel_expanded_request_id.is_some()
+    }
+
+    pub fn set_viewport(&mut self, width: u16, height: u16) {
+        self.split_available = width >= 120 && height >= 20;
+        let content_width = usize::from(width.saturating_sub(4)).max(1);
+        let content_height = usize::from(height.saturating_sub(
+            5 + u16::from(self.available_update.is_some()) + self.tab_height(height),
+        ))
+        .max(1);
+        if self.detail_content_width == content_width && self.viewport_height == content_height {
             return;
         }
+        self.detail_content_width = content_width;
+        self.viewport_height = content_height;
+        if matches!(
+            self.state,
+            AppState::ShowRequestDetail | AppState::ForwardResult
+        ) {
+            if self.detail_at_end {
+                self.detail_scroll = self.max_scroll();
+            } else if self.active_detail_search_match().is_some()
+                && matches!(self.state, AppState::ShowRequestDetail)
+            {
+                self.scroll_to_active_detail_search_match();
+            } else {
+                self.detail_scroll = self.detail_scroll.min(self.max_scroll());
+            }
+        }
+    }
 
-        self.detail_content_width = width;
-        self.scroll_to_active_detail_search_match();
+    pub fn tab_height(&self, height: u16) -> u16 {
+        if matches!(self.state, AppState::ForwardResult) {
+            0
+        } else if height < 18 {
+            1
+        } else {
+            3
+        }
     }
 
     fn clear_detail_search(&mut self) {
@@ -635,24 +694,10 @@ impl App {
 
         match self.current_tab {
             0 => {
-                let Some(request) = &self.selected_request else {
-                    return targets;
-                };
-                let content_length = request.content_length.to_string();
-                let mut fields = vec![
-                    ("Method", request.method.as_str()),
-                    ("URL", request.url.as_str()),
-                    ("Remote IP", request.remote_addr.as_str()),
-                    ("Timestamp", request.created_at.as_str()),
-                    ("Content Length", content_length.as_str()),
-                    ("Request ID", request.id.as_str()),
-                ];
-                if !self.forward_url_input.is_empty() {
-                    fields.push(("Last Forward URL", self.forward_url_input.as_str()));
-                }
-
-                for (index, (label, value)) in fields.into_iter().enumerate() {
-                    if matches(label) || matches(value) {
+                for (index, (label, value)) in
+                    crate::detail::info_fields(self).into_iter().enumerate()
+                {
+                    if matches(label) || matches(&value) {
                         targets.push(DetailSearchTarget::Info(index));
                     }
                 }
@@ -681,10 +726,7 @@ impl App {
                 let Some(response) = &self.selected_tunnel_response else {
                     return targets;
                 };
-                let status = response
-                    .status
-                    .map(|status| status.to_string())
-                    .unwrap_or_else(|| "Pending".to_string());
+                let status = response.status_text();
                 if matches("Status") || matches(&status) {
                     targets.push(DetailSearchTarget::ResponseStatus(0));
                 }
@@ -735,8 +777,9 @@ impl App {
             return;
         }
 
+        let pattern = ExactPattern::new(&query);
         self.detail_search_matches =
-            self.detail_targets_matching(|text| exact_match_indices(text, &query).is_some());
+            self.detail_targets_matching(|text| pattern.ends(text).next().is_some());
         if self.detail_search_matches.is_empty() {
             self.detail_search_matches =
                 self.detail_targets_matching(|text| fuzzy_matches(text, &query));
@@ -748,37 +791,15 @@ impl App {
     }
 
     fn scroll_to_active_detail_search_match(&mut self) {
-        let Some(target) = self.active_detail_search_match() else {
+        if self.active_detail_search_match().is_none() {
             return;
-        };
-
-        match target {
-            DetailSearchTarget::Info(_) | DetailSearchTarget::ResponseStatus(_) => {}
-            DetailSearchTarget::RequestHeader(index) => {
-                if let Some(request) = &self.selected_request {
-                    self.headers_scroll_offset =
-                        header_scroll_offset(&request.headers, index, self.detail_content_width);
-                }
-            }
-            DetailSearchTarget::RequestBody(index) => {
-                if let Some(body) = self.selected_body_text() {
-                    self.body_scroll_offset =
-                        body_line_scroll_offset(body, index, self.detail_content_width);
-                }
-            }
-            DetailSearchTarget::ResponseHeader(index) => {
-                if let Some(response) = &self.selected_tunnel_response {
-                    self.response_headers_scroll_offset =
-                        header_scroll_offset(&response.headers, index, self.detail_content_width);
-                }
-            }
-            DetailSearchTarget::ResponseBody(index) => {
-                if let Some(body) = self.response_body_text() {
-                    self.response_scroll_offset =
-                        body_line_scroll_offset(body, index, self.detail_content_width);
-                }
-            }
         }
+        let doc = self.document(self.detail_content_width);
+        let row = doc.active_row.unwrap_or(0);
+        let max = doc.lines.len().saturating_sub(self.viewport_height);
+        drop(doc);
+        self.detail_at_end = false;
+        self.detail_scroll = row.saturating_sub(self.viewport_height / 3).min(max);
     }
 
     fn move_detail_search_match(&mut self, forward: bool) {
@@ -802,6 +823,65 @@ impl App {
             return Ok(());
         }
 
+        // Route modified keys first so Ctrl+R can never fall through to replay.
+        if key.modifiers.intersects(
+            KeyModifiers::CONTROL
+                | KeyModifiers::ALT
+                | KeyModifiers::SUPER
+                | KeyModifiers::HYPER
+                | KeyModifiers::META,
+        ) {
+            if key.modifiers == KeyModifiers::CONTROL {
+                match key.code {
+                    KeyCode::Char('c' | 'C') => self.should_quit = true,
+                    KeyCode::Char('r' | 'R')
+                        if !self.help_open
+                            && !self.search_active
+                            && !self.detail_search_active
+                            && (matches!(self.state, AppState::Tunneling)
+                                || (matches!(self.state, AppState::ShowRequestDetail)
+                                    && self.detail_return_state
+                                        == Some(DetailReturnTarget::Tunneling))) =>
+                    {
+                        self.tunnel_actions_open = false;
+                        self.request_tunnel_reconnect();
+                    }
+                    _ => {}
+                }
+            }
+            return Ok(());
+        }
+        if self.help_open {
+            match key.code {
+                KeyCode::Char('q' | 'Q') => self.should_quit = true,
+                KeyCode::Char('?') | KeyCode::Esc => self.help_open = false,
+                KeyCode::Home => self.help_scroll.set(0),
+                KeyCode::End => self.help_scroll.set(usize::MAX),
+                KeyCode::Up | KeyCode::Char('k') => self
+                    .help_scroll
+                    .set(self.help_scroll.get().saturating_sub(1)),
+                KeyCode::Down | KeyCode::Char('j') => self
+                    .help_scroll
+                    .set(self.help_scroll.get().saturating_add(1)),
+                KeyCode::PageUp => self
+                    .help_scroll
+                    .set(self.help_scroll.get().saturating_sub(self.viewport_height)),
+                KeyCode::PageDown => self
+                    .help_scroll
+                    .set(self.help_scroll.get().saturating_add(self.viewport_height)),
+                _ => {}
+            }
+            return Ok(());
+        }
+        if key.code == KeyCode::Char('?')
+            && !self.search_active
+            && !self.detail_search_active
+            && !matches!(self.state, AppState::InputForwardUrl)
+        {
+            self.help_scroll.set(0);
+            self.help_open = true;
+            return Ok(());
+        }
         if matches!(self.state, AppState::ShowRequestDetail) && self.detail_search_active {
             match key.code {
                 KeyCode::Esc => {
@@ -820,7 +900,7 @@ impl App {
                     self.detail_search_active = false;
                 }
                 KeyCode::Backspace => {
-                    self.detail_search_input.pop();
+                    backspace(&mut self.detail_search_input);
                     self.refresh_detail_search_matches();
                 }
                 KeyCode::Char(c) => {
@@ -832,292 +912,178 @@ impl App {
             return Ok(());
         }
 
+        if matches!(self.state, AppState::Tunneling)
+            && !self.search_active
+            && matches!(
+                key.code,
+                KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::Home
+                    | KeyCode::End
+                    | KeyCode::PageUp
+                    | KeyCode::PageDown
+                    | KeyCode::Tab
+                    | KeyCode::Char('j' | 'k' | '/')
+            )
+        {
+            self.tunnel_selection_lost = false;
+        }
         match &self.state {
-            AppState::ShowRequestDetail => {
-                match key.code {
-                    KeyCode::Char('q') => {
-                        self.should_quit = true;
-                    }
-                    KeyCode::Esc if !self.detail_search_query.is_empty() => {
-                        self.clear_detail_search();
-                    }
-                    KeyCode::Char('b') | KeyCode::Esc => {
-                        self.current_tab = 0;
-                        self.clear_detail_search();
-                        self.selected_tunnel_response = None;
-                        self.state = match self.detail_return_state {
-                            Some(DetailReturnTarget::Tunneling) => AppState::Tunneling,
-                            _ => AppState::Listening,
-                        };
-                        self.detail_return_state = None;
-                    }
-                    KeyCode::Char('f' | 'e')
-                        if self.detail_return_state == Some(DetailReturnTarget::Tunneling) =>
+            AppState::ShowRequestDetail => match key.code {
+                KeyCode::Char('q' | 'Q') => {
+                    self.should_quit = true;
+                }
+                KeyCode::Esc if !self.detail_search_query.is_empty() => {
+                    self.clear_detail_search();
+                }
+                KeyCode::Char('b' | 'B') | KeyCode::Esc => {
+                    if self.detail_return_state == Some(DetailReturnTarget::Tunneling)
+                        && self.tunnel_expanded_request_id.is_some()
                     {
+                        self.tunnel_preview_tab = self.current_tab;
+                    }
+                    self.current_tab = 0;
+                    self.expired_delivery = None;
+                    self.clear_detail_search();
+                    self.selected_tunnel_response = None;
+                    self.state = match self.detail_return_state {
+                        Some(DetailReturnTarget::Tunneling) => AppState::Tunneling,
+                        _ => AppState::Listening,
+                    };
+                    self.detail_return_state = None;
+                }
+                KeyCode::Char('f' | 'F' | 'e' | 'E')
+                    if self.detail_return_state == Some(DetailReturnTarget::Tunneling) =>
+                {
+                    self.set_status_feedback(
+                        FeedbackKind::Warning,
+                        "Tunnel details are previews. Use R for exact local replay.",
+                    );
+                }
+                KeyCode::Char('r' | 'R')
+                    if self.detail_return_state == Some(DetailReturnTarget::Tunneling) =>
+                {
+                    let replay = self.replay_for_request(self.detail_tunnel_request());
+                    if let Ok(input) = replay {
+                        self.tunnel_replay_requested = Some(input);
+                        self.state = AppState::Tunneling;
+                        self.detail_return_state = None;
+                        self.selected_tunnel_response = None;
+                        self.clear_detail_search();
+                        self.set_tunnel_feedback(
+                            FeedbackKind::Info,
+                            "Replaying selected request...",
+                        );
+                    } else if let Err(message) = replay {
+                        self.set_status_feedback(FeedbackKind::Warning, message);
+                    }
+                }
+                KeyCode::Char('f' | 'F' | 'r' | 'R')
+                    if self
+                        .selected_request
+                        .as_ref()
+                        .is_some_and(|r| r.replay_body().is_err()) =>
+                {
+                    self.set_status_feedback(
+                        FeedbackKind::Warning,
+                        "Incomplete body. Use e for JSON export.",
+                    );
+                }
+                KeyCode::Char('f' | 'F') => {
+                    self.forward_url_input.clear();
+                    self.status_message = None;
+                    self.state = AppState::InputForwardUrl;
+                }
+                KeyCode::Char('r' | 'R') => {
+                    if let Some(target) = self.last_forward_url().map(str::to_owned) {
+                        self.begin_forward(target);
+                    } else {
                         self.set_status_feedback(
                             FeedbackKind::Warning,
-                            "Tunnel details are previews. Use R for exact local replay.",
+                            "Press f to forward this request before replaying.",
                         );
                     }
-                    KeyCode::Char('r' | 'R')
-                        if self.detail_return_state == Some(DetailReturnTarget::Tunneling) =>
-                    {
-                        let replay = self.replay_for_request(self.detail_tunnel_request());
-                        if let Ok(input) = replay {
-                            self.tunnel_replay_requested = Some(input);
-                            self.state = AppState::Tunneling;
-                            self.detail_return_state = None;
-                            self.selected_tunnel_response = None;
-                            self.clear_detail_search();
-                            self.set_tunnel_feedback(
-                                FeedbackKind::Info,
-                                "Replaying selected request...",
-                            );
-                        } else if let Err(message) = replay {
-                            self.set_status_feedback(FeedbackKind::Warning, message);
-                        }
-                    }
-                    KeyCode::Char('f') => {
-                        self.forward_url_input.clear();
-                        self.status_message = None;
-                        self.state = AppState::InputForwardUrl;
-                    }
-                    KeyCode::Char('r') => {
-                        if !self.forward_url_input.is_empty()
-                            && self.is_valid_url(&self.forward_url_input)
-                            && self.selected_request.is_some()
-                        {
-                            self.state = AppState::ForwardingRequest;
-                        } else {
-                            self.set_status_feedback(
-                                FeedbackKind::Warning,
-                                "Replay unavailable: forward this request to set a valid target URL.",
-                            );
-                        }
-                    }
-                    KeyCode::Char('e') if self.selected_request.is_some() => {
-                        self.state = AppState::ExportMenu;
-                    }
-                    KeyCode::Char('/') => {
-                        self.detail_search_active = true;
-                        self.detail_search_input = self.detail_search_query.clone();
-                        self.detail_search_saved_match_index = self.detail_search_match_index;
-                    }
-                    KeyCode::Tab | KeyCode::Right => {
-                        self.current_tab = (self.current_tab + 1) % self.num_detail_tabs();
-                        self.refresh_detail_search_matches();
-                    }
-                    KeyCode::BackTab | KeyCode::Left => {
-                        let num_tabs = self.num_detail_tabs();
-                        self.current_tab = if self.current_tab == 0 {
-                            num_tabs - 1
-                        } else {
-                            self.current_tab - 1
-                        };
-                        self.refresh_detail_search_matches();
-                    }
-                    KeyCode::Char('n') if !self.detail_search_query.is_empty() => {
-                        self.move_detail_search_match(true);
-                    }
-                    KeyCode::Char('N') if !self.detail_search_query.is_empty() => {
-                        self.move_detail_search_match(false);
-                    }
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        match self.current_tab {
-                            1 if self.headers_scroll_offset > 0 => {
-                                self.headers_scroll_offset -= 1;
-                            }
-                            2 if self.body_scroll_offset > 0 => {
-                                self.body_scroll_offset -= 1;
-                            }
-                            3 => {
-                                // Response tab: body first, then headers
-                                if self.response_scroll_offset > 0 {
-                                    self.response_scroll_offset -= 1;
-                                } else if self.response_headers_scroll_offset > 0 {
-                                    self.response_headers_scroll_offset -= 1;
-                                }
-                            }
-                            _ => {} // Info tab - no scrolling
-                        }
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => match self.current_tab {
-                        1 => {
-                            if let Some(request) = &self.selected_request {
-                                let max =
-                                    max_headers_scroll(&request.headers, self.detail_content_width);
-                                if self.headers_scroll_offset < max {
-                                    self.headers_scroll_offset += 1;
-                                }
-                            }
-                        }
-                        2 => {
-                            if let Some(body) = self.selected_body_text() {
-                                let max = max_body_scroll(body, self.detail_content_width);
-                                if self.body_scroll_offset < max {
-                                    self.body_scroll_offset += 1;
-                                }
-                            }
-                        }
-                        3 => {
-                            let headers_max = self.max_response_headers_scroll();
-                            if self.response_headers_scroll_offset < headers_max {
-                                self.response_headers_scroll_offset += 1;
-                            } else if let Some(body) = self.response_body_text() {
-                                let body_max = max_body_scroll(body, self.detail_content_width);
-                                if self.response_scroll_offset < body_max {
-                                    self.response_scroll_offset += 1;
-                                }
-                            }
-                        }
-                        _ => {}
-                    },
-                    KeyCode::PageUp => match self.current_tab {
-                        1 => {
-                            self.headers_scroll_offset =
-                                self.headers_scroll_offset.saturating_sub(10);
-                        }
-                        2 => {
-                            self.body_scroll_offset = self.body_scroll_offset.saturating_sub(10);
-                        }
-                        3 => {
-                            let take_from_body = self.response_scroll_offset.min(10);
-                            self.response_scroll_offset -= take_from_body;
-                            let remaining = 10 - take_from_body;
-                            self.response_headers_scroll_offset = self
-                                .response_headers_scroll_offset
-                                .saturating_sub(remaining);
-                        }
-                        _ => {}
-                    },
-                    KeyCode::PageDown => match self.current_tab {
-                        1 => {
-                            if let Some(request) = &self.selected_request {
-                                let max =
-                                    max_headers_scroll(&request.headers, self.detail_content_width);
-                                self.headers_scroll_offset =
-                                    (self.headers_scroll_offset + 10).min(max);
-                            }
-                        }
-                        2 => {
-                            if let Some(body) = self.selected_body_text() {
-                                let max = max_body_scroll(body, self.detail_content_width);
-                                self.body_scroll_offset = (self.body_scroll_offset + 10).min(max);
-                            }
-                        }
-                        3 => {
-                            let headers_max = self.max_response_headers_scroll();
-                            let header_room =
-                                headers_max.saturating_sub(self.response_headers_scroll_offset);
-                            let to_headers = header_room.min(10);
-                            self.response_headers_scroll_offset += to_headers;
-
-                            let remaining = 10 - to_headers;
-                            if remaining > 0
-                                && let Some(body) = self.response_body_text()
-                            {
-                                let body_max = max_body_scroll(body, self.detail_content_width);
-                                self.response_scroll_offset =
-                                    (self.response_scroll_offset + remaining).min(body_max);
-                            }
-                        }
-                        _ => {}
-                    },
-                    KeyCode::Home => match self.current_tab {
-                        1 => self.headers_scroll_offset = 0,
-                        2 => self.body_scroll_offset = 0,
-                        3 => {
-                            self.response_headers_scroll_offset = 0;
-                            self.response_scroll_offset = 0;
-                        }
-                        _ => {}
-                    },
-                    KeyCode::End => match self.current_tab {
-                        1 => {
-                            if let Some(request) = &self.selected_request {
-                                self.headers_scroll_offset =
-                                    max_headers_scroll(&request.headers, self.detail_content_width);
-                            }
-                        }
-                        2 => {
-                            if let Some(body) = self.selected_body_text() {
-                                self.body_scroll_offset =
-                                    max_body_scroll(body, self.detail_content_width);
-                            }
-                        }
-                        3 => {
-                            self.response_headers_scroll_offset =
-                                self.max_response_headers_scroll();
-                            if let Some(body) = self.response_body_text() {
-                                self.response_scroll_offset =
-                                    max_body_scroll(body, self.detail_content_width);
-                            } else {
-                                self.response_scroll_offset = 0;
-                            }
-                        }
-                        _ => {}
-                    },
-                    _ => {}
                 }
-            }
+                KeyCode::Char('e' | 'E') if self.selected_request.is_some() => {
+                    self.state = AppState::ExportMenu;
+                }
+                KeyCode::Char('/') => {
+                    self.detail_search_active = true;
+                    self.detail_search_input = self.detail_search_query.clone();
+                    self.detail_search_saved_match_index = self.detail_search_match_index;
+                }
+                KeyCode::Tab | KeyCode::Right => {
+                    self.current_tab = (self.current_tab + 1) % self.num_detail_tabs();
+                    self.refresh_detail_search_matches();
+                }
+                KeyCode::BackTab | KeyCode::Left => {
+                    let num_tabs = self.num_detail_tabs();
+                    self.current_tab = if self.current_tab == 0 {
+                        num_tabs - 1
+                    } else {
+                        self.current_tab - 1
+                    };
+                    self.refresh_detail_search_matches();
+                }
+                KeyCode::Char(c @ ('[' | ']'))
+                    if self.detail_return_state == Some(DetailReturnTarget::Tunneling) =>
+                {
+                    self.jump_route(c == ']');
+                }
+                KeyCode::Char('n') if !self.detail_search_query.is_empty() => {
+                    self.move_detail_search_match(true);
+                }
+                KeyCode::Char('N') if !self.detail_search_query.is_empty() => {
+                    self.move_detail_search_match(false);
+                }
+                key => self.scroll(key),
+            },
             AppState::Listening => {
                 if self.search_active {
-                    match key.code {
-                        KeyCode::Esc => {
-                            self.search_active = false;
-                            self.search_query.clear();
-                            self.selected_request_index = 0;
-                        }
-                        KeyCode::Enter => {
-                            self.search_active = false;
-                        }
-                        KeyCode::Backspace => {
-                            self.search_query.pop();
-                            self.selected_request_index = 0;
-                        }
-                        KeyCode::Char(c) => {
-                            self.search_query.push(c);
-                            self.selected_request_index = 0;
-                        }
-                        _ => {}
-                    }
+                    self.edit_filter(key.code);
                 } else {
                     match key.code {
-                        KeyCode::Char('q') | KeyCode::Esc => {
-                            self.should_quit = true;
-                        }
-                        KeyCode::Char('/') => {
-                            self.search_active = true;
+                        KeyCode::Esc if !self.search_query.is_empty() => {
                             self.search_query.clear();
-                            self.selected_request_index = 0;
+                            self.follow_listening();
                         }
-                        KeyCode::Up => {
-                            let filtered =
-                                Self::filter_requests(&self.listening_requests, &self.search_query);
-                            if self.selected_request_index > 0 {
-                                self.selected_request_index -= 1;
-                            }
-                            if !filtered.is_empty() {
-                                self.selected_request_index =
-                                    self.selected_request_index.min(filtered.len() - 1);
-                            }
+                        KeyCode::Char('q' | 'Q') | KeyCode::Esc => self.should_quit = true,
+                        KeyCode::Char('/') => {
+                            self.start_filter();
                         }
-                        KeyCode::Down => {
-                            let filtered =
-                                Self::filter_requests(&self.listening_requests, &self.search_query);
-                            if !filtered.is_empty()
-                                && self.selected_request_index < filtered.len() - 1
-                            {
-                                self.selected_request_index += 1;
+                        KeyCode::End => self.follow_listening(),
+                        KeyCode::Home
+                        | KeyCode::PageUp
+                        | KeyCode::PageDown
+                        | KeyCode::Up
+                        | KeyCode::Down
+                        | KeyCode::Char('j' | 'k') => {
+                            let last = self.visible_listening_indices().len().saturating_sub(1);
+                            self.selected_request_index = match key.code {
+                                KeyCode::Home => 0,
+                                KeyCode::PageUp => self.selected_request_index.saturating_sub(10),
+                                KeyCode::PageDown => self.selected_request_index + 10,
+                                KeyCode::Up | KeyCode::Char('k') => {
+                                    self.selected_request_index.saturating_sub(1)
+                                }
+                                _ => self.selected_request_index + 1,
                             }
+                            .min(last);
+                            self.listening_follow = false;
                         }
                         KeyCode::Enter => {
-                            let filtered =
-                                Self::filter_requests(&self.listening_requests, &self.search_query);
+                            let filtered = self.visible_listening_indices();
                             if let Some(&real_index) = filtered.get(self.selected_request_index)
                                 && let Some(request) = self.listening_requests.get(real_index)
                             {
                                 self.selected_request = Some(request.clone());
+                                self.expired_delivery = None;
+                                *self.document.get_mut() = Document::default();
+                                self.listening_follow = false;
+                                self.attempted_forward = None;
+                                self.forward_url_input.clear();
+                                self.forward_result = None;
+                                self.status_message = None;
                                 self.current_tab = 0;
                                 self.clear_detail_search();
                                 self.detail_return_state = Some(DetailReturnTarget::Listening);
@@ -1145,16 +1111,11 @@ impl App {
                 _ if self.tunnel_actions_open => {
                     match key.code {
                         KeyCode::Esc | KeyCode::Char('a') | KeyCode::Char('A') => {}
-                        KeyCode::Char('q') => {
+                        KeyCode::Char('q' | 'Q') => {
                             self.should_quit = true;
                         }
                         KeyCode::Char('d') | KeyCode::Char('D') => {
                             self.open_selected_tunnel_request_detail();
-                        }
-                        KeyCode::Char('r') | KeyCode::Char('R')
-                            if key.modifiers.contains(KeyModifiers::CONTROL) =>
-                        {
-                            self.request_tunnel_reconnect();
                         }
                         KeyCode::Char('r') | KeyCode::Char('R') => {
                             self.request_selected_tunnel_replay();
@@ -1178,76 +1139,63 @@ impl App {
                     }
                     self.tunnel_actions_open = false;
                 }
-                _ if self.search_active => match key.code {
-                    KeyCode::Esc => {
-                        self.search_active = false;
-                        self.search_query.clear();
-                        self.tunnel_selected_index = 0;
-                        self.tunnel_expanded_request_id = None;
-                    }
-                    KeyCode::Enter => {
-                        self.search_active = false;
-                    }
-                    KeyCode::Backspace => {
-                        self.search_query.pop();
-                        self.tunnel_selected_index = 0;
-                        self.tunnel_expanded_request_id = None;
-                    }
-                    KeyCode::Char(c) => {
-                        self.search_query.push(c);
-                        self.tunnel_selected_index = 0;
-                        self.tunnel_expanded_request_id = None;
-                    }
-                    _ => {}
-                },
+                _ if self.search_active => {
+                    self.edit_filter(key.code);
+                }
+                KeyCode::Char('!') => self.history_warning = false,
+                _ if self.tunnel_selection_lost
+                    && matches!(
+                        key.code,
+                        KeyCode::Char(
+                            'a' | 'A' | 'd' | 'D' | 'i' | 'I' | 'u' | 'U' | 'r' | 'R' | 'p' | 'P'
+                        ) | KeyCode::Enter
+                    ) =>
+                {
+                    self.set_tunnel_feedback(
+                        FeedbackKind::Warning,
+                        "Selection expired. Use arrows to reselect.",
+                    );
+                }
+                KeyCode::Esc if self.tunnel_expanded_request_id.is_some() => {
+                    self.tunnel_expanded_request_id = None;
+                }
                 KeyCode::Esc if !self.search_query.is_empty() => {
                     self.search_query.clear();
                     self.tunnel_selected_index = 0;
                     self.tunnel_expanded_request_id = None;
                 }
-                KeyCode::Char('q') | KeyCode::Esc => {
+                KeyCode::Char('q' | 'Q') | KeyCode::Esc => {
                     self.should_quit = true;
                 }
                 KeyCode::Char('/') => {
-                    self.search_active = true;
-                    self.search_query.clear();
+                    self.start_filter();
                     self.tunnel_selected_index = 0;
                     self.tunnel_expanded_request_id = None;
                     self.tunnel_actions_open = false;
                 }
-                KeyCode::Up | KeyCode::Char('k') if self.tunnel_selected_index > 0 => {
-                    self.tunnel_selected_index -= 1;
-                    self.tunnel_expanded_request_id = None;
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.select_tunnel_row(self.tunnel_selected_index.saturating_sub(1));
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    let filtered = self.visible_tunnel_request_indices();
-                    if !filtered.is_empty() && self.tunnel_selected_index < filtered.len() - 1 {
-                        self.tunnel_selected_index += 1;
-                        self.tunnel_expanded_request_id = None;
-                    }
+                    self.select_tunnel_row(self.tunnel_selected_index.saturating_add(1));
                 }
                 KeyCode::PageUp => {
-                    self.tunnel_selected_index = self.tunnel_selected_index.saturating_sub(10);
-                    self.tunnel_expanded_request_id = None;
+                    self.select_tunnel_row(self.tunnel_selected_index.saturating_sub(10));
                 }
                 KeyCode::PageDown => {
-                    let filtered = self.visible_tunnel_request_indices();
-                    if !filtered.is_empty() {
-                        self.tunnel_selected_index =
-                            (self.tunnel_selected_index + 10).min(filtered.len() - 1);
-                        self.tunnel_expanded_request_id = None;
-                    }
+                    self.select_tunnel_row(self.tunnel_selected_index.saturating_add(10));
                 }
                 KeyCode::Home => {
                     self.tunnel_selected_index = 0;
                     self.tunnel_expanded_request_id = None;
                 }
-                KeyCode::End => {
-                    let filtered = self.visible_tunnel_request_indices();
-                    if !filtered.is_empty() {
-                        self.tunnel_selected_index = filtered.len() - 1;
-                        self.tunnel_expanded_request_id = None;
-                    }
+                KeyCode::End => self.select_tunnel_row(usize::MAX),
+                KeyCode::Char(c @ ('[' | ']')) if !self.tunnel_selection_lost => {
+                    self.jump_route(c == ']');
+                }
+                KeyCode::Left | KeyCode::Right if self.split_open() => {
+                    let step = if key.code == KeyCode::Left { 3 } else { 1 };
+                    self.tunnel_preview_tab = (self.tunnel_preview_tab + step) % 4;
                 }
                 KeyCode::Tab => {
                     self.toggle_tunnel_pinned_view();
@@ -1260,11 +1208,6 @@ impl App {
                 }
                 KeyCode::Char('a') | KeyCode::Char('A') => {
                     self.tunnel_actions_open = true;
-                }
-                KeyCode::Char('r') | KeyCode::Char('R')
-                    if key.modifiers.contains(KeyModifiers::CONTROL) =>
-                {
-                    self.request_tunnel_reconnect();
                 }
                 KeyCode::Char('r') | KeyCode::Char('R') => {
                     self.request_selected_tunnel_replay();
@@ -1284,20 +1227,24 @@ impl App {
                 _ => {}
             },
             AppState::ExportMenu => match key.code {
-                KeyCode::Char('1') | KeyCode::Char('c') => {
+                KeyCode::Char('1' | 'c' | 'C') => {
                     if let Some(request) = &self.selected_request {
-                        let curl = Self::generate_curl(request);
                         let request_id = request.id.clone();
-                        self.copy_or_save_export(
-                            &curl,
-                            &request_id,
-                            "sh",
-                            "cURL command copied to clipboard.",
-                        );
+                        match self.listener_curl(request) {
+                            Ok(curl) => self.copy_or_save_export(
+                                &curl,
+                                &request_id,
+                                "sh",
+                                "cURL command copied to clipboard.",
+                            ),
+                            Err(error) => {
+                                self.set_status_feedback(FeedbackKind::Warning, error.to_string())
+                            }
+                        }
                     }
                     self.state = AppState::ShowRequestDetail;
                 }
-                KeyCode::Char('2') | KeyCode::Char('j') => {
+                KeyCode::Char('2' | 'j' | 'J') => {
                     if let Some(request) = &self.selected_request {
                         let request_id = request.id.clone();
                         match Self::generate_json_export(request) {
@@ -1326,57 +1273,50 @@ impl App {
             },
             AppState::InputForwardUrl => match key.code {
                 KeyCode::Enter => {
-                    if self.forward_url_input.is_empty() {
-                        self.set_status_feedback(
-                            FeedbackKind::Error,
-                            "Enter a target URL before forwarding.",
-                        );
-                    } else if !self.is_valid_url(&self.forward_url_input) {
-                        self.set_status_feedback(
-                            FeedbackKind::Error,
-                            "Target URL needs a host and an http:// or https:// scheme.",
-                        );
-                    } else {
-                        self.status_message = None;
-                        self.state = AppState::ForwardingRequest;
-                    }
+                    self.begin_forward(self.forward_url_input.clone());
                 }
                 KeyCode::Char(c) => {
                     self.forward_url_input.push(c);
                     self.status_message = None;
                 }
                 KeyCode::Backspace => {
-                    self.forward_url_input.pop();
+                    backspace(&mut self.forward_url_input);
                     self.status_message = None;
                 }
                 KeyCode::Esc => {
+                    self.forward_url_input.clear();
+                    self.status_message = None;
                     self.state = AppState::ShowRequestDetail;
                     self.refresh_detail_search_matches();
                 }
                 _ => {}
             },
-            AppState::ForwardResult => match key.code {
-                KeyCode::Char('q') => {
+            AppState::ForwardingRequest => {
+                if matches!(key.code, KeyCode::Char('q' | 'Q') | KeyCode::Esc) {
                     self.should_quit = true;
                 }
-                KeyCode::Char('b') | KeyCode::Esc => {
+            }
+            AppState::ForwardResult => match key.code {
+                KeyCode::Char('q' | 'Q') => {
+                    self.should_quit = true;
+                }
+                KeyCode::Char('b' | 'B') | KeyCode::Esc => {
                     self.state = AppState::ShowRequestDetail;
                     self.refresh_detail_search_matches();
                 }
-                _ => {}
+                key => self.scroll(key),
             },
             AppState::Error { .. } => match key.code {
-                KeyCode::Char('q') => {
+                KeyCode::Char('q' | 'Q') => {
                     self.should_quit = true;
                 }
-                KeyCode::Char('b') | KeyCode::Esc => {
+                KeyCode::Char('b' | 'B') | KeyCode::Esc => {
                     self.state = AppState::ShowRequestDetail;
                     self.refresh_detail_search_matches();
                 }
-                KeyCode::Char('r') => {
-                    if self.selected_request.is_some() && self.is_valid_url(&self.forward_url_input)
-                    {
-                        self.state = AppState::ForwardingRequest;
+                KeyCode::Char('r' | 'R') => {
+                    if let Some(url) = self.attempted_url().map(str::to_owned) {
+                        self.begin_forward(url);
                     } else {
                         self.set_status_feedback(
                             FeedbackKind::Warning,
@@ -1386,85 +1326,123 @@ impl App {
                 }
                 _ => {}
             },
-            _ => {}
         }
 
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn is_valid_url(&self, url: &str) -> bool {
-        reqwest::Url::parse(url).is_ok_and(|parsed| {
-            matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some()
-        })
+        TargetPolicy::validate_manual(url).is_ok()
     }
 
-    pub async fn forward_request(&mut self) -> Result<()> {
-        if let Some(request) = &self.selected_request {
-            let client = ApiClient::for_forwarding()?;
+    fn selected_target<'a>(&self, target: &'a Option<(String, String)>) -> Option<&'a str> {
+        let (id, url) = target.as_ref()?;
+        (self.selected_request.as_ref()?.id == *id).then_some(url.as_str())
+    }
 
-            match client
-                .forward_request(request, &self.forward_url_input)
-                .await
-            {
-                Ok(response) => {
-                    self.forward_result = Some(response);
-                    self.state = AppState::ForwardResult;
+    pub fn last_forward_url(&self) -> Option<&str> {
+        self.selected_target(&self.last_forward)
+    }
+
+    pub fn attempted_url(&self) -> Option<&str> {
+        self.selected_target(&self.attempted_forward)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_forward_attempt(&mut self, url: &str) {
+        self.attempted_forward = Some((
+            self.selected_request.as_ref().unwrap().id.clone(),
+            url.into(),
+        ));
+    }
+
+    fn begin_forward(&mut self, url: String) {
+        let Some(request) = &self.selected_request else {
+            return;
+        };
+        if let Err(error) = request.replay_body() {
+            self.set_status_feedback(FeedbackKind::Warning, error.to_string());
+        } else if let Err(error) = TargetPolicy::validate_manual(&url) {
+            self.set_status_feedback(FeedbackKind::Error, error.to_string());
+        } else {
+            self.attempted_forward = Some((request.id.clone(), url));
+            self.forward_url_input.clear();
+            self.forward_result = None;
+            self.status_message = None;
+            self.state = AppState::ForwardingRequest;
+        }
+    }
+
+    pub fn finish_forward(&mut self, id: &str, result: Result<ForwardResponse>) {
+        if !matches!(self.state, AppState::ForwardingRequest)
+            || self.selected_request.as_ref().is_none_or(|r| r.id != id)
+        {
+            return;
+        }
+        match result {
+            Ok(response) => {
+                // A received HTTP response confirms delivery even for redirects and errors.
+                if response.status_code.is_some() {
+                    self.last_forward.clone_from(&self.attempted_forward);
                 }
-                Err(e) => {
-                    self.state = AppState::Error {
-                        message: format!("Failed to forward request: {}", e),
-                        hint: None,
-                    };
-                }
+                self.reset_detail_scroll();
+                *self.document.get_mut() = Document::default();
+                self.forward_result = Some(response);
+                self.state = AppState::ForwardResult;
+            }
+            Err(error) => {
+                self.state = AppState::Error {
+                    message: format!("Forward failed: {error}"),
+                    hint: Some("Check the destination before retrying.".into()),
+                };
             }
         }
-
-        Ok(())
     }
 
-    pub fn generate_curl(request: &WebhookRequest) -> String {
+    pub fn export_url(&self, request: &WebhookRequest) -> Result<reqwest::Url> {
+        let url = if let Some(target) = self.last_forward_url() {
+            TargetPolicy::listener_url(target, "")?
+        } else {
+            TargetPolicy::listener_url(
+                &self.listening_target,
+                request.path.as_deref().unwrap_or(&request.url),
+            )?
+        };
+        Ok(request.with_query(url))
+    }
+
+    pub fn listener_curl(&self, request: &WebhookRequest) -> Result<String> {
+        Self::generate_curl(request, self.export_url(request)?.as_str())
+    }
+
+    fn generate_curl(request: &WebhookRequest, url: &str) -> Result<String> {
+        let body = request
+            .curl_body()
+            .map_err(|why| anyhow::anyhow!("{why}. Use JSON export."))?;
         let mut parts = vec![format!(
-            "curl --request {} --url {}",
+            "curl --request {} --url {} --globoff",
             shell_quote(&request.method),
-            shell_quote(&request.url)
+            shell_quote(url)
         )];
-
-        let skip_headers = ["cf-", "x-forwarded", "host", "content-length", "x-real-ip"];
-
-        for (key, value) in &request.headers {
-            let key_lower = key.to_lowercase();
-            // Exported commands drop the same proxy headers that forwarding does.
-            if skip_headers
-                .iter()
-                .any(|prefix| key_lower.starts_with(prefix))
-                || is_untrusted_proxy_header(key)
-            {
-                continue;
-            }
+        let mut headers: Vec<_> = request.replay_headers().collect();
+        headers.sort_unstable();
+        for (key, value) in headers {
             parts.push(format!(
                 "  --header {}",
                 shell_quote(&format!("{key}: {value}"))
             ));
         }
-
-        let has_body_method = matches!(request.method.as_str(), "POST" | "PUT" | "PATCH");
-        if has_body_method {
-            let body = request
-                .body
-                .as_ref()
-                .or(request.body_preview.as_ref())
-                .cloned()
-                .unwrap_or_default();
-            if !body.is_empty() {
-                parts.push(format!("  --data-raw {}", shell_quote(&body)));
-            }
+        if !body.is_empty() {
+            parts.push(format!("  --data-raw {}", shell_quote(body)));
         }
-
-        parts.join(SHELL_LINE_CONTINUATION)
+        Ok(parts.join(SHELL_LINE_CONTINUATION))
     }
 
     pub fn generate_json_export(request: &WebhookRequest) -> Result<String> {
-        Ok(serde_json::to_string_pretty(request)?)
+        let mut export = serde_json::to_value(request)?;
+        export["body_state"] = request.captured_body().state().into();
+        Ok(serde_json::to_string_pretty(&export)?)
     }
 
     fn export_filename(request_id: &str, extension: &str) -> String {
@@ -1532,175 +1510,246 @@ impl App {
         }
     }
 
-    pub fn filter_requests(requests: &VecDeque<WebhookRequest>, query: &str) -> Vec<usize> {
-        if query.is_empty() {
-            return (0..requests.len()).collect();
+    fn selected_listener_id(&self) -> Option<String> {
+        self.visible_listening_indices()
+            .get(self.selected_request_index)
+            .map(|&i| self.listening_requests[i].id.clone())
+    }
+
+    fn start_filter(&mut self) {
+        self.saved_filter.clone_from(&self.search_query);
+        self.saved_filter_selection = match self.state {
+            AppState::Listening if !self.listening_follow => self.selected_listener_id(),
+            AppState::Tunneling => self.selected_tunnel_request_id(),
+            _ => None,
+        };
+        self.search_active = true;
+    }
+
+    fn select_filtered(&mut self, restore: Option<String>) {
+        if matches!(self.state, AppState::Listening) {
+            if let Some(id) = restore
+                && let Some(index) = self
+                    .visible_listening_indices()
+                    .iter()
+                    .position(|&i| self.listening_requests[i].id == id)
+            {
+                self.selected_request_index = index;
+                self.listening_follow = false;
+            } else {
+                self.follow_listening();
+            }
+        } else {
+            self.tunnel_selected_index = restore
+                .as_ref()
+                .and_then(|id| self.find_visible_tunnel_request_position(id))
+                .unwrap_or(0);
+            self.tunnel_expanded_request_id = None;
         }
-        let q = query.to_lowercase();
-        requests
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| {
-                r.method.to_lowercase().contains(&q)
-                    || r.url.to_lowercase().contains(&q)
-                    || r.path
-                        .as_deref()
-                        .is_some_and(|p| p.to_lowercase().contains(&q))
-                    || r.body_preview
-                        .as_deref()
-                        .is_some_and(|b| b.to_lowercase().contains(&q))
-                    || r.remote_addr.to_lowercase().contains(&q)
-            })
-            .map(|(i, _)| i)
-            .collect()
+    }
+
+    fn edit_filter(&mut self, code: KeyCode) {
+        let mut restore = None;
+        match code {
+            KeyCode::Esc => {
+                self.search_active = false;
+                self.search_query = std::mem::take(&mut self.saved_filter);
+                restore = self.saved_filter_selection.take();
+            }
+            KeyCode::Enter => {
+                self.search_active = false;
+                self.saved_filter.clear();
+                self.saved_filter_selection = None;
+            }
+            KeyCode::Backspace => backspace(&mut self.search_query),
+            KeyCode::Char(c) => self.search_query.push(c),
+            _ => return,
+        }
+        self.select_filtered(restore);
+    }
+
+    // Treat a bracketed paste as a single edit. Neither action keys nor a
+    // trailing newline in clipboard text may dispatch a request.
+    pub fn handle_paste(&mut self, text: &str) {
+        if self.help_open {
+            return;
+        }
+        let text = text.trim_end_matches(['\r', '\n']);
+        if text.chars().any(char::is_control) {
+            let message = "Paste a single line without control characters.";
+            if matches!(self.state, AppState::Tunneling) {
+                self.set_tunnel_feedback(FeedbackKind::Warning, message);
+            } else {
+                self.set_status_feedback(FeedbackKind::Warning, message);
+            }
+            return;
+        }
+        match self.state {
+            AppState::InputForwardUrl => {
+                self.forward_url_input.push_str(text);
+                self.status_message = None;
+            }
+            AppState::ShowRequestDetail if self.detail_search_active => {
+                self.detail_search_input.push_str(text);
+                self.refresh_detail_search_matches();
+            }
+            AppState::Listening | AppState::Tunneling if self.search_active => {
+                self.search_query.push_str(text);
+                self.select_filtered(None);
+            }
+            _ => {}
+        }
+    }
+
+    fn follow_listening(&mut self) {
+        self.listening_follow = true;
+        self.selected_request_index = self.visible_listening_indices().len().saturating_sub(1);
+    }
+
+    #[cfg(test)]
+    fn filter_requests(requests: &VecDeque<WebhookRequest>, query: &str) -> Vec<usize> {
+        Matches::default().listener_indices(requests, query, &HashMap::new())
+    }
+
+    pub fn visible_listening_indices(&self) -> Vec<usize> {
+        self.listener_matches.borrow_mut().listener_indices(
+            &self.listening_requests,
+            &self.search_query,
+            &self.listening_activity,
+        )
     }
 
     pub fn push_listening_request(&mut self, mut request: WebhookRequest) {
-        let selected_request_id =
-            Self::filter_requests(&self.listening_requests, &self.search_query)
-                .get(self.selected_request_index)
-                .and_then(|index| self.listening_requests.get(*index))
-                .map(|request| request.id.clone());
+        let selected = if self.listening_follow {
+            None
+        } else {
+            self.selected_listener_id()
+        };
 
-        request.body = truncate_body(request.body);
-        request.body_preview = truncate_body(request.body_preview);
+        // Never put presentation markers in a replayable payload. Copy only the
+        // retained prefix so a huge allocation cannot survive behind a short slice.
+        if let Some(full) = request.body.take() {
+            if full.len() > MAX_BODY_SIZE {
+                request.body_preview =
+                    Some(full[..full.floor_char_boundary(MAX_BODY_SIZE)].to_owned());
+            } else {
+                request.body = Some(full);
+                request.body_preview = None;
+            }
+        } else if let Some(preview) = &mut request.body_preview {
+            preview.truncate(preview.floor_char_boundary(MAX_BODY_SIZE));
+            preview.shrink_to_fit();
+        }
+
+        self.listening_activity.insert(
+            request.id.clone(),
+            ListeningActivity {
+                received_at: std::time::Instant::now(),
+                delivery: None,
+            },
+        );
+        self.listener_matches.get_mut().push(&request);
         self.listening_requests.push_back(request);
         self.listening_stats.total_requests += 1;
-
-        if self.listening_requests.len() > MAX_LISTENING_REQUESTS {
-            self.listening_requests.pop_front();
-        }
-
-        let filtered = Self::filter_requests(&self.listening_requests, &self.search_query);
-        if let Some(selected_request_id) = selected_request_id
-            && let Some(position) = filtered.iter().position(|index| {
-                self.listening_requests
-                    .get(*index)
-                    .is_some_and(|request| request.id == selected_request_id)
-            })
+        while self.listening_requests.len() > MAX_LISTENING_REQUESTS
+            || self.listener_matches.get_mut().over_budget()
         {
-            self.selected_request_index = position;
+            let Some(expired) = self.listening_requests.pop_front() else {
+                break;
+            };
+            self.listener_matches.get_mut().evict();
+            let removed = self.listening_activity.remove(&expired.id);
+            if self.inspecting_listener(&expired.id) {
+                self.expired_delivery = removed.and_then(|activity| activity.delivery);
+            }
+        }
+        self.reconcile_listener_selection(selected);
+    }
+
+    fn reconcile_listener_selection(&mut self, selected: Option<String>) {
+        if self.listening_follow {
+            self.follow_listening();
         } else {
-            self.selected_request_index = self
-                .selected_request_index
-                .min(filtered.len().saturating_sub(1));
+            let filtered = self.visible_listening_indices();
+            self.selected_request_index = filtered
+                .iter()
+                .position(|&i| Some(&self.listening_requests[i].id) == selected.as_ref())
+                .unwrap_or(
+                    self.selected_request_index
+                        .min(filtered.len().saturating_sub(1)),
+                );
         }
     }
 
-    fn contains_query(value: &str, query: &str) -> bool {
-        value.to_lowercase().contains(query)
+    fn inspecting_listener(&self, id: &str) -> bool {
+        self.detail_return_state == Some(DetailReturnTarget::Listening)
+            && self.selected_request.as_ref().is_some_and(|r| r.id == id)
     }
 
-    fn tunnel_status_matches(request: &TunnelRequest, query: &str) -> bool {
-        request
-            .status
-            .is_some_and(|status| status.to_string().contains(query))
-            || request
-                .error
-                .as_deref()
-                .is_some_and(|error| Self::contains_query(error, query))
-            || (request.error.is_some() && "error".contains(query))
-            || (request.status.is_none() && request.error.is_none() && "pending".contains(query))
+    pub(crate) fn detail_delivery(&self) -> Option<&Delivery> {
+        let request = self.selected_request.as_ref()?;
+        self.listening_activity
+            .get(&request.id)
+            .and_then(|a| a.delivery.as_ref())
+            .or(self.expired_delivery.as_ref())
     }
 
-    fn tunnel_headers_match(request: &TunnelRequest, query: &str) -> bool {
-        request.headers.iter().any(|(key, value)| {
-            Self::contains_query(key, query) || Self::contains_query(value, query)
-        })
+    fn refresh_live_detail(&mut self) {
+        *self.document.get_mut() = Document::default();
+        if !matches!(self.state, AppState::ShowRequestDetail) {
+            return;
+        }
+        let at_end = self.detail_at_end;
+        if !self.detail_search_text().is_empty() {
+            self.refresh_detail_search_matches();
+        }
+        if at_end {
+            self.scroll(KeyCode::End);
+        }
     }
 
-    fn tunnel_request_matches_field(request: &TunnelRequest, field: &str, query: &str) -> bool {
-        match field {
-            "method" => Self::contains_query(&request.method, query),
-            "path" | "url" => {
-                Self::contains_query(&request.path, query)
-                    || Self::contains_query(&request.query_string, query)
+    pub fn record_delivery(&mut self, id: &str, delivery: Delivery) {
+        match delivery.status {
+            Some(200..=299) => self.listening_stats.successful_forwards += 1,
+            Some(300..=399) => self.listening_stats.redirects += 1,
+            _ => self.listening_stats.failed_forwards += 1,
+        }
+        let filtered = self.listener_matches.get_mut().filters_delivery();
+        let selected = if filtered && !self.listening_follow {
+            self.selected_listener_id()
+        } else {
+            None
+        };
+        if let Some(activity) = self.listening_activity.get_mut(id) {
+            activity.delivery = Some(delivery);
+            if filtered {
+                self.reconcile_listener_selection(selected);
             }
-            "status" => Self::tunnel_status_matches(request, query),
-            "body" => {
-                request
-                    .body
-                    .as_deref()
-                    .is_some_and(|body| Self::contains_query(body, query))
-                    || request
-                        .response_body
-                        .as_deref()
-                        .is_some_and(|body| Self::contains_query(body, query))
-            }
-            "header" | "headers" | "from" | "ip" => Self::tunnel_headers_match(request, query),
-            "error" => request
-                .error
-                .as_deref()
-                .is_some_and(|error| Self::contains_query(error, query)),
-            "pinned" | "pin" => {
-                Self::parse_bool_filter(query).is_some_and(|expected| request.pinned == expected)
-            }
-            _ => false,
+        } else if self.inspecting_listener(id) {
+            self.expired_delivery = Some(delivery);
+        }
+        if self.current_tab == 0 && self.inspecting_listener(id) {
+            self.refresh_live_detail();
         }
     }
 
-    fn tunnel_request_matches_query(request: &TunnelRequest, query: &str) -> bool {
-        let query = query.trim().to_lowercase();
-        if query.is_empty() {
-            return true;
-        }
-
-        if matches!(query.as_str(), "pinned" | "pin") {
-            return request.pinned;
-        }
-
-        if let Some((field, value)) = query.split_once(':') {
-            let value = value.trim();
-            if !value.is_empty() && Self::tunnel_request_matches_field(request, field.trim(), value)
-            {
-                return true;
-            }
-        }
-
-        Self::contains_query(&request.method, &query)
-            || Self::contains_query(&request.path, &query)
-            || Self::contains_query(&request.query_string, &query)
-            || Self::tunnel_status_matches(request, &query)
-            || Self::tunnel_headers_match(request, &query)
-            || request
-                .body
-                .as_deref()
-                .is_some_and(|body| Self::contains_query(body, &query))
-            || request
-                .response_body
-                .as_deref()
-                .is_some_and(|body| Self::contains_query(body, &query))
-    }
-
-    fn parse_bool_filter(value: &str) -> Option<bool> {
-        match value.trim() {
-            "true" | "yes" | "1" | "on" => Some(true),
-            "false" | "no" | "0" | "off" => Some(false),
-            _ => None,
-        }
-    }
-
-    pub fn filter_tunnel_requests(requests: &VecDeque<TunnelRequest>, query: &str) -> Vec<usize> {
-        requests
-            .iter()
-            .enumerate()
-            .rev()
-            .filter(|(_, request)| Self::tunnel_request_matches_query(request, query))
-            .map(|(index, _)| index)
-            .collect()
+    #[cfg(test)]
+    fn filter_tunnel_requests(requests: &VecDeque<TunnelRequest>, query: &str) -> Vec<usize> {
+        let mut indices = Matches::default().indices(requests, query);
+        indices.reverse();
+        indices
     }
 
     pub fn visible_tunnel_request_indices(&self) -> Vec<usize> {
-        Self::filter_tunnel_requests(&self.tunnel_requests, &self.search_query)
-            .into_iter()
-            .filter(|request_index| {
-                !self.tunnel_pinned_only
-                    || self
-                        .tunnel_requests
-                        .get(*request_index)
-                        .is_some_and(|request| request.pinned)
-            })
-            .collect()
+        let mut indices = self
+            .tunnel_matches
+            .borrow_mut()
+            .indices(&self.tunnel_requests, &self.search_query);
+        if self.tunnel_pinned_only {
+            indices.retain(|&i| self.tunnel_requests[i].pinned);
+        }
+        indices.reverse();
+        indices
     }
 
     fn find_visible_tunnel_request_position(&self, request_id: &str) -> Option<usize> {
@@ -1730,7 +1779,11 @@ impl App {
     }
 
     pub fn is_tunnel_follow_pinned(&self) -> bool {
-        self.tunnel_selected_index != 0 || self.tunnel_expanded_request_id.is_some()
+        self.tunnel_selected_index != 0
+            || self.tunnel_expanded_request_id.is_some()
+            || self.tunnel_actions_open
+            || self.help_open
+            || self.detail_return_state == Some(DetailReturnTarget::Tunneling)
     }
 
     pub fn tunnel_pinned_count(&self) -> usize {
@@ -1778,7 +1831,7 @@ impl App {
         if let Some(input) = &request.replay_input {
             return Ok(input.clone());
         }
-        Err(if request.completed_at.is_none() {
+        Err(if request.status.is_none() && request.error.is_none() {
             "Wait for this request to finish before replaying"
         } else if request.error.is_some() {
             "Delivery failed or was interrupted. Check whether your handler ran before retrying."
@@ -1805,6 +1858,9 @@ impl App {
         self.tunnel_connected_at = None;
         self.tunnel_error = Some("Manual reconnect requested...".to_string());
         self.set_tunnel_feedback(FeedbackKind::Info, "Restarting tunnel connection...");
+        if matches!(self.state, AppState::ShowRequestDetail) {
+            self.set_status_feedback(FeedbackKind::Info, "Reconnecting tunnel…");
+        }
     }
 
     pub fn guest_claim_command(&self) -> Option<String> {
@@ -1855,9 +1911,12 @@ impl App {
         request.pinned = !request.pinned;
         let request_id = request.request_id.clone();
         let pinned = request.pinned;
+        self.tunnel_matches
+            .get_mut()
+            .changed(request_index, request);
 
         let status_message = if pinned {
-            "Request pinned"
+            "Temporary pin · last 500 or 128 MiB"
         } else {
             "Request unpinned"
         };
@@ -1936,28 +1995,134 @@ impl App {
             None
         };
 
+        self.tunnel_matches.get_mut().push(&request);
         self.tunnel_requests.push_back(request);
-        if self.tunnel_requests.len() > MAX_TUNNEL_REQUESTS {
-            self.tunnel_requests.pop_front();
-        }
+        self.trim_tunnel_history();
+        self.reconcile_tunnel_selection(selected_request_id);
+    }
 
-        if let Some(expanded_id) = &self.tunnel_expanded_request_id
-            && !self
-                .tunnel_requests
-                .iter()
-                .any(|request| request.request_id == *expanded_id)
+    fn trim_tunnel_history(&mut self) {
+        while self.tunnel_requests.len() > MAX_TUNNEL_REQUESTS
+            || self.tunnel_matches.get_mut().over_budget()
         {
-            self.tunnel_expanded_request_id = None;
+            let Some(expired) = self.tunnel_requests.pop_front() else {
+                break;
+            };
+            self.tunnel_matches.get_mut().evict();
+            if expired.pinned {
+                self.set_tunnel_feedback(
+                    FeedbackKind::Warning,
+                    "Oldest pin expired from recent history.",
+                );
+            }
         }
+    }
 
-        if let Some(selected_request_id) = selected_request_id
-            && let Some(position) = self.find_visible_tunnel_request_position(&selected_request_id)
+    fn reconcile_tunnel_selection(&mut self, previous: Option<String>) {
+        if let Some(id) = previous.as_deref()
+            && let Some(position) = self.find_visible_tunnel_request_position(id)
         {
             self.tunnel_selected_index = position;
             return;
         }
-
+        // An open preview is an action target. Never silently retarget it on eviction.
+        if (self.tunnel_actions_open || self.tunnel_expanded_request_id.is_some())
+            && (previous.is_some() || self.selected_tunnel_request().is_some())
+        {
+            self.tunnel_actions_open = false;
+            self.tunnel_selection_lost = true;
+            self.set_tunnel_feedback(
+                FeedbackKind::Warning,
+                "Selection expired. Use arrows to reselect.",
+            );
+        }
+        self.tunnel_expanded_request_id = None;
         self.clamp_tunnel_selection();
+    }
+
+    pub fn update_tunnel_request(&mut self, id: &str, update: impl FnOnce(&mut TunnelRequest)) {
+        let Some(index) = self.tunnel_requests.iter().position(|r| r.request_id == id) else {
+            return;
+        };
+        let selected = self.selected_tunnel_request_id();
+        let request = &mut self.tunnel_requests[index];
+        update(request);
+        self.tunnel_matches.get_mut().changed(index, request);
+        if self.detail_return_state == Some(DetailReturnTarget::Tunneling)
+            && self.selected_request.as_ref().is_some_and(|r| r.id == id)
+        {
+            self.load_tunnel_snapshot(index);
+            self.refresh_live_detail();
+        }
+        self.trim_tunnel_history();
+        self.reconcile_tunnel_selection(selected);
+    }
+
+    fn select_tunnel_row(&mut self, requested: usize) {
+        let visible = self.visible_tunnel_request_indices();
+        let row = requested.min(visible.len().saturating_sub(1));
+        if row == self.tunnel_selected_index {
+            return;
+        }
+        self.tunnel_selected_index = row;
+        self.tunnel_expanded_request_id = if self.split_open() {
+            visible
+                .get(row)
+                .map(|&i| self.tunnel_requests[i].request_id.clone())
+        } else {
+            None
+        };
+    }
+
+    fn jump_route(&mut self, older: bool) {
+        let detail = matches!(self.state, AppState::ShowRequestDetail);
+        let visible = self.visible_tunnel_request_indices();
+        let Some(&raw) = visible.get(self.tunnel_selected_index) else {
+            return;
+        };
+        let request = &self.tunnel_requests[raw];
+        if detail
+            && self
+                .selected_request
+                .as_ref()
+                .is_none_or(|r| r.id != request.request_id)
+        {
+            self.set_status_feedback(FeedbackKind::Warning, "Request is no longer in this view.");
+            return;
+        }
+        let same = |&i: &usize| request.same_route(&self.tunnel_requests[i]);
+        let match_at = if older {
+            let from = self.tunnel_selected_index + 1;
+            visible[from..].iter().position(same).map(|n| from + n)
+        } else {
+            visible[..self.tunnel_selected_index].iter().rposition(same)
+        };
+        let Some(row) = match_at else {
+            let message = if older {
+                "No older request for this route in this view."
+            } else {
+                "No newer request for this route in this view."
+            };
+            if detail {
+                self.set_status_feedback(FeedbackKind::Info, message);
+            } else {
+                self.set_tunnel_feedback(FeedbackKind::Info, message);
+            }
+            return;
+        };
+        self.tunnel_selected_index = row;
+        if self.tunnel_expanded_request_id.is_some() {
+            self.tunnel_expanded_request_id =
+                Some(self.tunnel_requests[visible[row]].request_id.clone());
+        }
+        if detail {
+            self.status_message = None;
+            self.load_tunnel_snapshot(visible[row]);
+            *self.document.get_mut() = Document::default();
+            self.refresh_detail_search_matches();
+        } else {
+            self.tunnel_status_message = None;
+        }
     }
 
     fn toggle_selected_tunnel_request_expansion(&mut self) {
@@ -1971,6 +2136,7 @@ impl App {
         if self.tunnel_expanded_request_id.as_deref() == Some(request.request_id.as_str()) {
             self.tunnel_expanded_request_id = None;
         } else {
+            self.tunnel_preview_tab = 3;
             self.tunnel_expanded_request_id = Some(request.request_id.clone());
         }
     }
@@ -1983,7 +2149,7 @@ impl App {
         }
     }
 
-    fn open_tunnel_request_detail(&mut self, request_index: usize) {
+    fn load_tunnel_snapshot(&mut self, request_index: usize) {
         let Some(tunnel_req) = self.tunnel_requests.get(request_index).cloned() else {
             return;
         };
@@ -1991,7 +2157,7 @@ impl App {
 
         let webhook_req = WebhookRequest {
             id: tunnel_req.request_id,
-            timestamp: 0,
+            timestamp: tunnel_req.captured_at.timestamp(),
             remote_addr: "Tunnel".to_string(),
             headers: tunnel_req.headers,
             content_length: tunnel_req.body_size.unwrap_or_default() as i64,
@@ -1999,15 +2165,13 @@ impl App {
             url: public_path,
             path: Some(tunnel_req.path),
             query_params: parse_query_string(&tunnel_req.query_string),
-            created_at: chrono::Utc::now().to_rfc3339(),
+            created_at: tunnel_req.captured_at.to_rfc3339(),
             body_preview: tunnel_req.body,
             body: None,
         };
         self.selected_request = Some(webhook_req);
 
-        let duration_ms = tunnel_req
-            .completed_at
-            .map(|completed| completed.duration_since(tunnel_req.received_at).as_millis() as u64);
+        let duration_ms = tunnel_req.duration_ms;
         self.selected_tunnel_response = Some(TunnelResponseData {
             status: tunnel_req.status,
             headers: tunnel_req.response_headers.unwrap_or_default(),
@@ -2015,8 +2179,16 @@ impl App {
             duration_ms,
             error: tunnel_req.error,
         });
+    }
 
-        self.current_tab = 0;
+    fn open_tunnel_request_detail(&mut self, request_index: usize) {
+        self.load_tunnel_snapshot(request_index);
+        *self.document.get_mut() = Document::default();
+        self.current_tab = if self.split_open() {
+            self.tunnel_preview_tab
+        } else {
+            0
+        };
         self.clear_detail_search();
         self.detail_return_state = Some(DetailReturnTarget::Tunneling);
         self.state = AppState::ShowRequestDetail;
@@ -2110,7 +2282,8 @@ mod tests {
             path: path.to_string(),
             received_at: std::time::Instant::now(),
             status,
-            completed_at: status.map(|_| std::time::Instant::now()),
+            captured_at: chrono::Utc::now(),
+            duration_ms: status.map(|_| 0),
             error: None,
             headers: HashMap::new(),
             body: None,
@@ -2196,15 +2369,18 @@ mod tests {
     fn test_tunnel_stats_record_response_tracks_status_buckets() {
         let mut stats = TunnelStats::default();
 
+        stats.record_response(101, 2);
         stats.record_response(200, 20);
+        stats.record_response(307, 8);
         stats.record_response(404, 30);
         stats.record_response(503, 40);
 
-        assert_eq!(stats.success, 3);
+        assert_eq!(stats.responses, 5);
         assert_eq!(stats.status_2xx, 1);
+        assert_eq!(stats.status_3xx, 1);
         assert_eq!(stats.status_4xx, 1);
         assert_eq!(stats.status_5xx, 1);
-        assert_eq!(stats.total_duration_ms, 90);
+        assert_eq!(stats.total_duration_ms, 100);
     }
 
     #[test]
@@ -2419,11 +2595,11 @@ mod tests {
 
         app.handle_key_event(key_event(KeyCode::Char('n'))).unwrap();
         assert_eq!(app.detail_search_progress(), Some((2, 2)));
-        assert!(app.body_scroll_offset > 0);
+        assert!(app.detail_scroll > 0);
 
         app.handle_key_event(key_event(KeyCode::Char('n'))).unwrap();
         assert_eq!(app.detail_search_progress(), Some((1, 2)));
-        assert_eq!(app.body_scroll_offset, 0);
+        assert_eq!(app.detail_scroll, 0);
 
         app.handle_key_event(key_event(KeyCode::Char('N'))).unwrap();
         assert_eq!(app.detail_search_progress(), Some((2, 2)));
@@ -2575,6 +2751,144 @@ mod tests {
         assert!(matches!(app.state, AppState::Tunneling));
     }
 
+    fn split_fixture() -> App {
+        let mut a = make_app_with_state(AppState::Tunneling);
+        a.set_viewport(120, 32);
+        for (i, (method, path, code)) in [
+            ("POST", "/invoice", 200),
+            ("GET", "/invoice", 200),
+            ("POST", "/invoice", 503),
+            ("POST", "/invoice.paid", 201),
+            ("POST", "/invoice", 503),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut r = make_tunnel_request(&format!("id{i}"), method, path, Some(code));
+            r.query_string = format!("attempt={i}");
+            r.response_body = Some(format!("response {i}"));
+            r.pinned = i == 0 || i == 4;
+            a.push_tunnel_request(r);
+        }
+        press(&mut a, KeyCode::Enter);
+        a
+    }
+
+    #[test]
+    fn split_navigation_preserves_tab_and_only_matches_the_visible_method_and_path() {
+        let mut a = split_fixture();
+        assert!(a.split_open());
+        assert_eq!(a.tunnel_preview_tab, 3);
+        press(&mut a, KeyCode::Char(']'));
+        assert_eq!(a.tunnel_expanded_request_id.as_deref(), Some("id2"));
+        press(&mut a, KeyCode::Left);
+        press(&mut a, KeyCode::Char('d'));
+        assert_eq!(a.current_tab, 2);
+        press(&mut a, KeyCode::Right);
+        press(&mut a, KeyCode::Char(']'));
+        assert_eq!(a.detail_tunnel_request().unwrap().request_id, "id0");
+        assert_eq!(a.current_tab, 3);
+        assert!(
+            a.document(80)
+                .lines
+                .iter()
+                .any(|line| line.to_string().contains("response 0"))
+        );
+        // At the oldest match, stay on the same request.
+        press(&mut a, KeyCode::Char(']'));
+        assert_eq!(a.tunnel_selected_index, 4);
+        press(&mut a, KeyCode::Char('['));
+        press(&mut a, KeyCode::Esc);
+        assert_eq!(a.tunnel_expanded_request_id.as_deref(), Some("id2"));
+        assert_eq!(a.tunnel_preview_tab, 3);
+        press(&mut a, KeyCode::Esc);
+        assert!(!a.should_quit && !a.split_open());
+        assert_eq!(a.selected_tunnel_request_id().as_deref(), Some("id2"));
+        assert!(a.take_tunnel_replay_request().is_none());
+    }
+
+    #[test]
+    fn split_follows_deliberate_motion_but_keeps_identity_on_arrival_and_resize() {
+        let mut a = split_fixture();
+        press(&mut a, KeyCode::Down);
+        press(&mut a, KeyCode::Right);
+        assert_eq!(a.tunnel_preview_tab, 0);
+        a.push_tunnel_request(make_tunnel_request("new", "POST", "/invoice", Some(500)));
+        assert_eq!(a.tunnel_selected_index, 2);
+        assert_eq!(a.tunnel_expanded_request_id.as_deref(), Some("id3"));
+        for (width, height, open) in [
+            (119, 32, false),
+            (120, 19, false),
+            (120, 20, true),
+            (80, 24, false),
+            (144, 36, true),
+        ] {
+            a.set_viewport(width, height);
+            assert_eq!(a.split_open(), open);
+            assert_eq!(a.tunnel_expanded_request_id.as_deref(), Some("id3"));
+            assert_eq!(a.tunnel_preview_tab, 0);
+        }
+        press(&mut a, KeyCode::End);
+        assert_eq!(a.tunnel_expanded_request_id.as_deref(), Some("id0"));
+        press(&mut a, KeyCode::Home);
+        assert!(!a.is_tunnel_follow_pinned());
+        assert_eq!(a.selected_tunnel_request_id().as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn route_jumps_respect_pins_and_filters_and_are_literal_in_an_editor() {
+        let mut a = split_fixture();
+        press(&mut a, KeyCode::Tab);
+        assert!(a.tunnel_pinned_only && a.split_open());
+        press(&mut a, KeyCode::Char(']'));
+        assert_eq!(a.tunnel_expanded_request_id.as_deref(), Some("id0"));
+        press(&mut a, KeyCode::Tab);
+        press(&mut a, KeyCode::Char('/'));
+        press(&mut a, KeyCode::Char(']'));
+        assert_eq!(a.search_query, "]");
+        press(&mut a, KeyCode::Esc);
+        press(&mut a, KeyCode::Char('/'));
+        a.handle_paste("status:503");
+        press(&mut a, KeyCode::Enter);
+        press(&mut a, KeyCode::Enter);
+        for _ in 0..2 {
+            press(&mut a, KeyCode::Char(']'));
+        }
+        assert_eq!(a.tunnel_expanded_request_id.as_deref(), Some("id2"));
+        press(&mut a, KeyCode::Esc);
+        assert_eq!(a.search_query, "status:503");
+        press(&mut a, KeyCode::Esc);
+        assert!(a.search_query.is_empty() && !a.should_quit);
+    }
+
+    #[test]
+    fn expired_split_cannot_act_on_replacement_or_jump_from_a_stale_detail() {
+        let mut a = split_fixture();
+        press(&mut a, KeyCode::End);
+        press(&mut a, KeyCode::Char('d'));
+        for i in 0..MAX_TUNNEL_REQUESTS {
+            a.push_tunnel_request(make_tunnel_request(
+                &format!("new-{i}"),
+                "POST",
+                "/invoice",
+                Some(200),
+            ));
+        }
+        assert!(a.tunnel_selection_lost && !a.split_open());
+        press(&mut a, KeyCode::Char('['));
+        assert_eq!(a.selected_request.as_ref().unwrap().id, "id0");
+        press(&mut a, KeyCode::Esc);
+        for c in ['p', 'r', 'a', 'd', ']'] {
+            press(&mut a, KeyCode::Char(c));
+        }
+        assert!(!a.tunnel_actions_open && a.take_tunnel_replay_request().is_none());
+        assert_eq!(a.tunnel_pinned_count(), 0);
+        assert!(matches!(a.state, AppState::Tunneling));
+        press(&mut a, KeyCode::Home);
+        press(&mut a, KeyCode::Enter);
+        assert!(a.split_open());
+    }
+
     #[test]
     fn test_enter_from_tunneling_toggles_expanded_request() {
         let mut app = make_app_with_state(AppState::Tunneling);
@@ -2601,7 +2915,7 @@ mod tests {
             app.tunnel_status_message
                 .as_ref()
                 .map(|feedback| feedback.message.as_str()),
-            Some("Request pinned")
+            Some("Temporary pin · last 500 or 128 MiB")
         );
 
         app.handle_key_event(key_event(KeyCode::Char('p'))).unwrap();
@@ -2808,6 +3122,172 @@ mod tests {
         ));
     }
 
+    fn press(app: &mut App, code: KeyCode) {
+        app.handle_key_event(key_event(code)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn modified_keys_never_replay_even_when_the_selected_input_is_complete() {
+        let target = TargetPolicy::resolve("http://127.0.0.1:4567", false, false)
+            .await
+            .unwrap();
+        for (setup, reconnect) in [
+            ("", true),
+            ("a", true),
+            ("d", true),
+            ("/", false),
+            ("d/", false),
+            ("?", false),
+        ] {
+            let mut app = make_app_with_state(AppState::Tunneling);
+            let mut r = make_tunnel_request("req", "POST", "/order", Some(201));
+            r.replay_input = Some(
+                crate::tunnel::ReplayInput::capture(
+                    &target,
+                    None,
+                    "req",
+                    "POST",
+                    "/order",
+                    "",
+                    &[],
+                    b"{}",
+                )
+                .unwrap()
+                .complete("0".repeat(64), 1024),
+            );
+            app.push_tunnel_request(r);
+            for c in setup.chars() {
+                press(&mut app, KeyCode::Char(c));
+            }
+            for modifier in [KeyModifiers::ALT, KeyModifiers::CONTROL] {
+                app.handle_key_event(key_event_with_modifiers(KeyCode::Char('r'), modifier))
+                    .unwrap();
+                assert!(app.take_tunnel_replay_request().is_none(), "{setup}");
+                assert_eq!(
+                    app.take_tunnel_reconnect_request(),
+                    reconnect && modifier == KeyModifiers::CONTROL,
+                    "{setup}"
+                );
+            }
+            app.handle_key_event(key_event_with_modifiers(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+            ))
+            .unwrap();
+            assert!(app.should_quit);
+        }
+    }
+
+    #[test]
+    fn arrival_preserves_menu_target_and_eviction_requires_reselection() {
+        let mut app = make_app_with_state(AppState::Tunneling);
+        app.push_tunnel_request(make_tunnel_request("first", "POST", "/old", Some(200)));
+        press(&mut app, KeyCode::Char('a'));
+        app.push_tunnel_request(make_tunnel_request("second", "POST", "/new", Some(200)));
+        press(&mut app, KeyCode::Char('p'));
+        assert!(app.tunnel_requests[0].pinned);
+        assert!(!app.tunnel_requests[1].pinned);
+        press(&mut app, KeyCode::Char('a'));
+        for i in 2..=MAX_TUNNEL_REQUESTS {
+            app.push_tunnel_request(make_tunnel_request(&i.to_string(), "GET", "/", Some(200)));
+        }
+        assert!(!app.tunnel_actions_open && app.tunnel_selection_lost);
+        press(&mut app, KeyCode::Char('p'));
+        assert_eq!(app.tunnel_pinned_count(), 0);
+        press(&mut app, KeyCode::Home);
+        press(&mut app, KeyCode::Char('p'));
+        assert!(app.tunnel_requests.back().unwrap().pinned);
+    }
+
+    #[test]
+    fn filtered_selection_tracks_ids_and_live_completion_refreshes_find() {
+        use crate::tunnel::TunnelEvent;
+        let mut app = make_app_with_state(AppState::Tunneling);
+        for id in ["one", "two", "three"] {
+            let mut r = make_tunnel_request(id, "POST", "/test", None);
+            r.body = Some("previous status:404 Óscar".into());
+            r.received_at -= std::time::Duration::from_secs(60);
+            app.push_tunnel_request(r);
+        }
+        for (query, expected) in [
+            ("status:404", 0),
+            ("body:ÓSCAR", 3),
+            ("id:ONE", 1),
+            ("one", 1),
+            ("status:pending", 3),
+        ] {
+            app.search_query = query.into();
+            assert_eq!(
+                app.visible_tunnel_request_indices().len(),
+                expected,
+                "{query}"
+            );
+        }
+        press(&mut app, KeyCode::End);
+        app.update_tunnel_request("three", |r| r.status = Some(201));
+        assert_eq!(app.tunnel_selected_index, 1);
+        assert_eq!(app.selected_tunnel_request_id().as_deref(), Some("one"));
+        press(&mut app, KeyCode::Char('d'));
+        let created = app.selected_request.as_ref().unwrap().created_at.clone();
+        app.current_tab = 3;
+        apply_detail_search(&mut app, "created");
+        assert_eq!(app.detail_search_progress(), Some((0, 0)));
+        crate::tui::apply_event(
+            &mut app,
+            TunnelEvent::RequestForwarded {
+                request_id: "one".into(),
+                status: 201,
+                duration_ms: 42,
+                replay_input: None,
+                response_headers: HashMap::new(),
+                response_body: Some("created".into()),
+                response_body_size: 7,
+            },
+        );
+        let response = app.selected_tunnel_response.as_ref().unwrap();
+        assert_eq!(response.status_text(), "201");
+        assert_eq!(response.duration_ms, Some(42));
+        assert_eq!(app.tunnel_requests[0].duration_ms, Some(42));
+        assert_eq!(app.tunnel_stats.total_duration_ms, 42);
+        assert_eq!(app.selected_request.as_ref().unwrap().created_at, created);
+        assert_eq!(app.detail_search_progress(), Some((1, 1)));
+        assert!(app.document(76).active_row.is_some());
+        assert_eq!(app.selected_tunnel_request_id().as_deref(), Some("two"));
+        app.search_query = "body:CREATED".into();
+        assert_eq!(app.visible_tunnel_request_indices(), vec![0]);
+        app.search_query = "status:failed".into();
+        crate::tui::apply_event(
+            &mut app,
+            TunnelEvent::RequestFailed {
+                request_id: "two".into(),
+                error: "refused".into(),
+            },
+        );
+        assert_eq!(app.visible_tunnel_request_indices(), vec![1]);
+        app.open_selected_tunnel_request_detail();
+        assert_eq!(
+            app.selected_tunnel_response.as_ref().unwrap().status_text(),
+            "Failed"
+        );
+    }
+
+    #[test]
+    fn stream_gaps_persist_across_feedback_and_count_across_acknowledgements() {
+        let mut app = make_app_with_state(AppState::Tunneling);
+        for n in 1..=2 {
+            crate::tui::apply_event(
+                &mut app,
+                crate::tunnel::TunnelEvent::StreamGap { dropped_events: 3 },
+            );
+            app.tunnel_status_message = None;
+            app.tick();
+            assert!(app.history_warning);
+            assert_eq!(app.skipped_events, n * 3);
+            press(&mut app, KeyCode::Char('!'));
+            assert!(!app.history_warning);
+        }
+    }
+
     #[test]
     fn unavailable_streamed_body_is_never_replayed_or_exported_as_empty() {
         let mut app = make_app_with_state(AppState::Tunneling);
@@ -2986,7 +3466,8 @@ mod tests {
             path: "/webhook".to_string(),
             received_at: std::time::Instant::now(),
             status: Some(200),
-            completed_at: Some(std::time::Instant::now()),
+            captured_at: chrono::Utc::now(),
+            duration_ms: Some(0),
             error: None,
             headers: HashMap::new(),
             body: Some("{\"test\":true}".to_string()),
@@ -3022,7 +3503,8 @@ mod tests {
             path: "/search".to_string(),
             received_at: std::time::Instant::now(),
             status: Some(200),
-            completed_at: Some(std::time::Instant::now()),
+            captured_at: chrono::Utc::now(),
+            duration_ms: Some(0),
             error: None,
             headers: HashMap::new(),
             body: None,
@@ -3090,16 +3572,13 @@ mod tests {
         });
         app.current_tab = 3;
 
-        let headers_max = 10usize.saturating_sub(1);
-        for _ in 0..headers_max {
+        // The entire response is one document, including all headers.
+        for _ in 0..11 {
             app.handle_key_event(key_event(KeyCode::Down)).unwrap();
         }
-        assert_eq!(app.response_headers_scroll_offset, headers_max);
-        assert_eq!(app.response_scroll_offset, 0);
-
-        app.handle_key_event(key_event(KeyCode::Down)).unwrap();
-        assert_eq!(app.response_headers_scroll_offset, headers_max);
-        assert_eq!(app.response_scroll_offset, 1);
+        assert_eq!(app.detail_scroll, 11);
+        app.handle_key_event(key_event(KeyCode::End)).unwrap();
+        assert_eq!(app.detail_scroll + 16, app.document(76).lines.len());
     }
 
     #[test]
@@ -3113,7 +3592,7 @@ mod tests {
 
         app.handle_key_event(key_event(KeyCode::Down)).unwrap();
 
-        assert_eq!(app.body_scroll_offset, 1);
+        assert_eq!(app.detail_scroll, 1);
     }
 
     #[test]
@@ -3129,7 +3608,7 @@ mod tests {
 
         app.handle_key_event(key_event(KeyCode::Down)).unwrap();
 
-        assert_eq!(app.headers_scroll_offset, 1);
+        assert_eq!(app.detail_scroll, 1);
     }
 
     #[test]
@@ -3219,10 +3698,290 @@ mod tests {
     // === Replay tests ===
 
     #[test]
+    fn paste_is_an_edit_and_target_reuse_is_confirmed_and_request_specific() {
+        let mut app = make_app_with_state(AppState::Listening);
+        let mut request = make_request("DELETE", "/orders/1000");
+        request
+            .query_params
+            .insert("tenant".into(), "north wind".into());
+        request.body = Some("test!".into());
+        request.content_length = 5;
+        let id = request.id.clone();
+        app.listening_target = "http://localhost:3000/api".into();
+        app.push_listening_request(request);
+        app.handle_paste("qrp\n");
+        assert!(!app.should_quit);
+        press(&mut app, KeyCode::Enter);
+        let curl = app
+            .listener_curl(app.selected_request.as_ref().unwrap())
+            .unwrap();
+        assert!(curl.contains("http://localhost:3000/api/orders/1000?tenant=north+wind"));
+        assert!(curl.contains("DELETE") && curl.contains("--data-raw") && curl.contains("test!"));
+        press(&mut app, KeyCode::Char('f'));
+        app.handle_paste("http://localhost:3000/test?x=1");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.state, AppState::InputForwardUrl));
+        assert!(app.attempted_url().is_none());
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('r'));
+        assert!(matches!(app.state, AppState::ShowRequestDetail));
+        assert!(app.last_forward_url().is_none());
+        press(&mut app, KeyCode::Char('f'));
+        app.handle_paste("http://localhost:3001/first\nr\n");
+        assert!(app.forward_url_input.is_empty());
+        let target = "http://localhost:3001/first";
+        app.handle_paste(&format!("{target}\r\n"));
+        assert!(matches!(app.state, AppState::InputForwardUrl));
+        assert_eq!(app.forward_url_input, target);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.attempted_url(), Some(target));
+        assert!(app.last_forward_url().is_none());
+        app.finish_forward("wrong-id", Err(anyhow::anyhow!("wrong request")));
+        assert!(matches!(app.state, AppState::ForwardingRequest));
+        app.finish_forward(
+            &id,
+            Ok(ForwardResponse {
+                success: false,
+                status_code: Some(503),
+                headers: Default::default(),
+                body: "busy".into(),
+                error_message: None,
+                target_url: target.into(),
+                duration_ms: 25,
+            }),
+        );
+        assert!(app.document(76).title.contains("503 HTTP error"));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('f'));
+        app.handle_paste("http://localhost:3002/canceled");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.last_forward_url(), Some(target));
+        assert!(app.forward_url_input.is_empty());
+        press(&mut app, KeyCode::Char('r'));
+        assert_eq!(app.attempted_url(), Some(target));
+        app.finish_forward(&id, Err(anyhow::anyhow!("connection failed")));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Esc);
+        app.push_listening_request(make_request("POST", "/other"));
+        press(&mut app, KeyCode::End);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.last_forward_url().is_none());
+        press(&mut app, KeyCode::Char('r'));
+        assert!(matches!(app.state, AppState::ShowRequestDetail));
+    }
+
+    #[test]
+    fn oversized_utf8_preview_never_becomes_payload_or_curl() {
+        let mut app = make_app_with_state(AppState::Listening);
+        let mut request = make_request("POST", "/test");
+        request.body = Some("€".repeat(MAX_BODY_SIZE / 3 + 2));
+        request.content_length = request.body.as_ref().unwrap().len() as i64;
+        app.push_listening_request(request);
+        press(&mut app, KeyCode::Enter);
+        let selected = app.selected_request.as_ref().unwrap();
+        let preview = selected.body_preview.as_deref().unwrap();
+        assert!(preview.len() <= MAX_BODY_SIZE && !preview.contains(TRUNCATED_BODY_MARKER));
+        assert!(app.listener_curl(selected).is_err());
+        assert!(selected.replay_body().is_err());
+        let json: serde_json::Value =
+            serde_json::from_str(&App::generate_json_export(selected).unwrap()).unwrap();
+        assert_eq!(json["body_state"], "preview");
+        assert!(json["body"].is_null());
+        for key in ['r', 'f'] {
+            press(&mut app, KeyCode::Char(key));
+            assert!(matches!(app.state, AppState::ShowRequestDetail));
+        }
+    }
+
+    #[test]
+    fn listener_navigation_and_cancel_keep_the_inspected_id_until_end() {
+        let mut app = make_app_with_state(AppState::Listening);
+        for i in 0..15 {
+            let mut r = make_request("POST", "/order");
+            r.id = format!("order-{i:02}");
+            app.push_listening_request(r);
+        }
+        assert_eq!(app.selected_request_index, 14);
+        press(&mut app, KeyCode::Home);
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.selected_listener_id().as_deref(), Some("order-10"));
+        assert!(!app.listening_follow);
+        press(&mut app, KeyCode::Char('/'));
+        app.handle_paste("id:ORDER-01");
+        assert_eq!(app.selected_listener_id().as_deref(), Some("order-01"));
+        app.push_listening_request(make_request("GET", "/health"));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.selected_listener_id().as_deref(), Some("order-10"));
+        assert!(!app.listening_follow);
+        press(&mut app, KeyCode::Enter);
+        app.push_listening_request(make_request("GET", "/health"));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.selected_listener_id().as_deref(), Some("order-10"));
+        press(&mut app, KeyCode::End);
+        assert!(app.listening_follow);
+        assert_eq!(app.selected_request_index, 16);
+        press(&mut app, KeyCode::Char('/'));
+        app.handle_paste("POST");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.selected_listener_id().as_deref(), Some("order-14"));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.search_query.is_empty() && !app.should_quit);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn open_listener_detail_preserves_outcome_across_eviction_and_tab_changes() {
+        for late in [false, true] {
+            let mut app = make_app_with_state(AppState::Listening);
+            app.listening_target = "http://localhost:3000".into();
+            let request = make_request("POST", "/test");
+            let id = request.id.clone();
+            let delivery = || Delivery {
+                status: Some(503),
+                target: "http://localhost:3000/test".into(),
+                error: None,
+                duration_ms: 42,
+            };
+            app.push_listening_request(request);
+            press(&mut app, KeyCode::Enter);
+            if !late {
+                app.record_delivery(&id, delivery());
+            }
+            press(&mut app, KeyCode::Tab);
+            for _ in 0..MAX_LISTENING_REQUESTS {
+                app.push_listening_request(make_request("GET", "/health"));
+            }
+            assert!(!app.listening_activity.contains_key(&id));
+            if late {
+                app.record_delivery(&id, delivery());
+            }
+            press(&mut app, KeyCode::Left);
+            let fields = crate::detail::info_fields(&app);
+            assert!(
+                fields
+                    .iter()
+                    .any(|(name, value)| *name == "Delivery" && value == "503 HTTP error · 42ms")
+            );
+            press(&mut app, KeyCode::Esc);
+            press(&mut app, KeyCode::Enter);
+            assert!(app.detail_delivery().is_none());
+        }
+    }
+
+    #[test]
+    fn end_stays_at_bottom_when_a_pending_response_finishes() {
+        let mut app = make_app_with_state(AppState::Tunneling);
+        app.push_tunnel_request(make_tunnel_request("one", "POST", "/", None));
+        press(&mut app, KeyCode::Char('d'));
+        press(&mut app, KeyCode::Left);
+        app.set_viewport(40, 12);
+        press(&mut app, KeyCode::End);
+        app.update_tunnel_request("one", |r| {
+            r.status = Some(503);
+            r.response_body = Some("line\n".repeat(75));
+        });
+        assert!(app.detail_scroll > 0);
+        assert_eq!(app.detail_scroll, app.max_scroll());
+    }
+
+    #[test]
+    fn listener_results_join_by_id_and_filter_by_real_outcome() {
+        let mut app = make_app_with_state(AppState::Listening);
+        for id in ["ok", "rejected", "moved", "lost"] {
+            let mut r = make_request("POST", "/test");
+            r.id = id.into();
+            r.body = Some("previous status:503".into());
+            r.remote_addr = "Tunnel".into();
+            r.headers
+                .insert("content-type".into(), "application/json".into());
+            r.headers.insert("x-real-ip".into(), "2001:db8::1".into());
+            app.push_listening_request(r);
+        }
+        press(&mut app, KeyCode::Char('/'));
+        app.handle_paste("status:pending");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.selected_listener_id().as_deref(), Some("moved"));
+        for (id, status) in [
+            ("rejected", Some(503)),
+            ("lost", None),
+            ("ok", Some(201)),
+            ("moved", Some(302)),
+        ] {
+            let delivery = Delivery {
+                status,
+                target: "http://localhost:3000/orders".into(),
+                duration_ms: 42,
+                error: status.is_none().then(|| "refused".into()),
+            };
+            app.record_delivery(id, delivery);
+            if id != "moved" {
+                assert_eq!(app.selected_listener_id().as_deref(), Some("moved"));
+            }
+        }
+        assert!(app.visible_listening_indices().is_empty());
+        assert_eq!(app.listening_stats.successful_forwards, 1);
+        assert_eq!(app.listening_stats.failed_forwards, 2);
+        assert_eq!(app.listening_stats.redirects, 1);
+        for (query, expected) in [
+            ("status:503", vec![1]),
+            ("status:failed", vec![3]),
+            ("error:refused", vec![3]),
+            ("status:302", vec![2]),
+            ("from:json", vec![]),
+            ("from:2001:db8", vec![0, 1, 2, 3]),
+            ("body:status:503", vec![0, 1, 2, 3]),
+            ("lost", vec![3]),
+        ] {
+            app.search_query = query.into();
+            assert_eq!(app.visible_listening_indices(), expected, "{query}");
+        }
+        press(&mut app, KeyCode::Enter);
+        let fields = crate::detail::info_fields(&app);
+        assert!(
+            fields
+                .iter()
+                .any(|(key, value)| *key == "Delivery" && value == "Transport failed · 42ms")
+        );
+        assert!(
+            fields
+                .iter()
+                .any(|(key, value)| *key == "Error" && value == "refused")
+        );
+    }
+
+    #[test]
+    fn search_handles_overlapping_matches_unicode_and_long_repetitive_input() {
+        assert_eq!(detail_match_indices("abABA", "aba", false), [0, 1, 2, 3, 4]);
+        assert_eq!(detail_match_indices("Óscar", "ÓS", false), [0, 1]);
+        assert_eq!(detail_match_indices("👩🏽‍💻 test", "test", false), [5, 6, 7, 8]);
+        assert!(
+            detail_match_indices(
+                &"a".repeat(90_000),
+                &format!("{}b", "a".repeat(30_000)),
+                false
+            )
+            .is_empty()
+        );
+        let mut app = make_app_with_state(AppState::Listening);
+        press(&mut app, KeyCode::Char('/'));
+        app.handle_paste("Q👩🏽‍💻e\u{301}");
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(app.search_query, "Q👩🏽‍💻");
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(app.search_query, "Q");
+        assert!(!app.should_quit);
+    }
+
+    #[test]
     fn test_replay_with_valid_url_transitions_to_forwarding() {
         let mut app = make_app_with_state(AppState::ShowRequestDetail);
         app.selected_request = Some(make_request("POST", "/webhook"));
-        app.forward_url_input = "http://localhost:3000".to_string();
+        app.last_forward = Some((
+            app.selected_request.as_ref().unwrap().id.clone(),
+            "http://localhost:3000".to_string(),
+        ));
         app.handle_key_event(key_event(KeyCode::Char('r'))).unwrap();
         assert!(matches!(app.state, AppState::ForwardingRequest));
     }
@@ -3280,7 +4039,10 @@ mod tests {
             hint: None,
         });
         app.selected_request = Some(make_request("POST", "/webhook"));
-        app.forward_url_input = "http://localhost:3000".to_string();
+        app.attempted_forward = Some((
+            app.selected_request.as_ref().unwrap().id.clone(),
+            "http://localhost:3000".to_string(),
+        ));
 
         app.handle_key_event(key_event(KeyCode::Char('r'))).unwrap();
 
@@ -3315,7 +4077,7 @@ mod tests {
     #[test]
     fn test_generate_curl_basic_get() {
         let request = make_request("GET", "https://example.com/hook");
-        let curl = App::generate_curl(&request);
+        let curl = App::generate_curl(&request, &request.url).unwrap();
         assert!(curl.contains("curl --request 'GET' --url 'https://example.com/hook'"));
         assert!(curl.contains("https://example.com/hook"));
         assert!(!curl.contains("--data-raw"));
@@ -3331,7 +4093,7 @@ mod tests {
         let mut request = request;
         request.body = Some(r#"{"key":"value"}"#.to_string());
 
-        let curl = App::generate_curl(&request);
+        let curl = App::generate_curl(&request, &request.url).unwrap();
         assert!(curl.contains("curl --request 'POST'"));
         assert!(curl.contains("--data-raw"));
         assert!(curl.contains("--header 'content-type: application/json'"));
@@ -3345,7 +4107,7 @@ mod tests {
             vec![("x-'header", "value'; touch /tmp/header #")],
         );
 
-        let curl = App::generate_curl(&request);
+        let curl = App::generate_curl(&request, &request.url).unwrap();
 
         #[cfg(not(windows))]
         let expected = [
@@ -3381,7 +4143,7 @@ mod tests {
         let mut request = make_request("POST", "https://example.com/hook");
         request.body = Some("@/etc/passwd".to_string());
 
-        let curl = App::generate_curl(&request);
+        let curl = App::generate_curl(&request, &request.url).unwrap();
 
         assert!(curl.contains("--data-raw '@/etc/passwd'"));
     }
@@ -3401,7 +4163,7 @@ mod tests {
             ],
         );
 
-        let curl = App::generate_curl(&request);
+        let curl = App::generate_curl(&request, &request.url).unwrap();
         assert!(!curl.contains("cf-connecting-ip"));
         assert!(!curl.contains("x-forwarded-for"));
         assert!(!curl.contains("host"));
@@ -3430,7 +4192,7 @@ mod tests {
             ],
         );
 
-        let curl = App::generate_curl(&request);
+        let curl = App::generate_curl(&request, &request.url).unwrap();
 
         assert!(!curl.contains("203.0.113.9"), "{curl}");
         assert!(!curl.contains("evil.example"), "{curl}");
@@ -3521,12 +4283,14 @@ mod tests {
 
         app.push_listening_request(request);
 
-        assert!(
-            app.listening_requests
-                .front()
-                .and_then(|request| request.body.as_deref())
-                .is_some_and(|body| body.ends_with(TRUNCATED_BODY_MARKER))
-        );
+        let stored = app.listening_requests.front().unwrap();
+        assert!(stored.body.is_none());
+        assert_eq!(stored.body_preview.as_ref().unwrap().len(), MAX_BODY_SIZE);
+        assert!(stored.replay_body().is_err());
+        assert!(app.listener_curl(stored).is_err());
+        let json = App::generate_json_export(stored).unwrap();
+        assert!(json.contains("\"body_state\": \"preview\""));
+        assert!(!json.contains(TRUNCATED_BODY_MARKER));
     }
 
     #[test]

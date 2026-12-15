@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use tokio::sync::watch;
+use std::sync::LazyLock;
 
 const LOGO: &[&str] = &[
     "                            **%%%%%%%%%%%%*",
@@ -40,7 +40,7 @@ const FRAME_MARGIN_Y: f64 = 1.0;
 const SHADES: &[u8] = b" .,-~:;=!*#$@";
 const WOBBLE: f64 = 0.24;
 const SPEED: f64 = 0.032;
-const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+pub const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
 #[derive(Clone, Debug)]
 struct LogoPoint {
@@ -73,33 +73,17 @@ struct RenderOptions {
     use_original_glyphs: bool,
 }
 
-pub fn spawn_logo_animation() -> watch::Receiver<String> {
-    let model = build_logo_model();
+/// The event loop requests frames only while an empty panel can display them.
+pub fn animation_frame(elapsed: Duration) -> String {
+    static MODEL: LazyLock<LogoModel> = LazyLock::new(build_logo_model);
     let options = RenderOptions {
         cols: TUI_COLS,
         rows: TUI_ROWS,
         wobble: WOBBLE,
         use_original_glyphs: false,
     };
-    let initial_frame = render_ascii(&model, 0.0, options);
-    let (tx, rx) = watch::channel(initial_frame);
-
-    tokio::spawn(async move {
-        let mut angle = 0.0;
-        let mut interval = tokio::time::interval(FRAME_INTERVAL);
-
-        interval.tick().await;
-        loop {
-            interval.tick().await;
-            angle += SPEED;
-
-            if tx.send(render_ascii(&model, angle, options)).is_err() {
-                break;
-            }
-        }
-    });
-
-    rx
+    let angle = elapsed.as_secs_f64() / FRAME_INTERVAL.as_secs_f64() * SPEED;
+    render_ascii(&MODEL, angle, options)
 }
 
 fn build_logo_model() -> LogoModel {
