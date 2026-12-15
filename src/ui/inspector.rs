@@ -93,15 +93,29 @@ pub(super) fn draw(
                 content.push(Line::from("Waiting for the local response").dim());
             }
             if let Some(headers) = r.response_headers.as_ref().filter(|h| !h.is_empty()) {
-                // Reserve space for the actual error, including on short screens.
-                content.headers(
-                    headers,
-                    "Response headers",
-                    (content.capacity / 3).clamp(1, 5),
-                );
+                // Reserve a title and at least one response line, even when
+                // the list has a filter, a warning and an update banner.
+                let reserve = if r.response_body.is_some() { 2 } else { 0 };
+                let limit = content.capacity.saturating_sub(reserve);
+                if content.lines.len() + 2 <= limit {
+                    content.headers(
+                        headers,
+                        "Response headers",
+                        (content.capacity / 3).clamp(1, 5),
+                    );
+                    if content.lines.len() > limit {
+                        content.lines.truncate(limit);
+                        content.more = true;
+                    }
+                } else {
+                    content.more = true;
+                }
             }
             if r.response_body.is_some() || r.status.is_some() {
-                if !content.lines.is_empty() && content.capacity > 7 {
+                if !content.lines.is_empty()
+                    && content.capacity > 7
+                    && content.lines.len() + 3 <= content.capacity
+                {
                     content.push(Line::default());
                 }
                 content.body(
@@ -252,7 +266,9 @@ impl Preview {
         let lines = if truncated {
             prefix.lines().map(|s| Line::from(s.to_owned())).collect()
         } else {
-            JsonHighlighter::highlight_json(prefix)
+            let (lines, more) = preview_body_lines(prefix, self.capacity - self.lines.len());
+            self.more |= more;
+            lines
         };
         for line in lines {
             if self.lines.len() == self.capacity {

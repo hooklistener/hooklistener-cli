@@ -72,33 +72,36 @@ fn preview(frame: &mut Frame, area: Rect, request: &TunnelRequest) {
     let width = usize::from(area.width);
     let mut lines = vec![];
     let cap = usize::from(area.height.saturating_sub(1));
-    let body_rows = cap.saturating_sub(2) / 2;
-    for (name, meta, body) in [
+    let body_rows = cap.saturating_sub(2);
+    for (name, meta, body, rows) in [
         (
             "Request",
             tunnel_metadata_summary(Some(&request.headers), request.body_size),
             request.body.as_deref(),
+            body_rows / 2,
         ),
         (
             "Response",
             tunnel_response_metadata_summary(request),
             request.response_body.as_deref(),
+            body_rows.div_ceil(2),
         ),
     ] {
+        if cap < 2 && name == "Request" {
+            continue;
+        }
         lines.push(Line::from(Span::styled(
             middle(&format!("{name} · {meta}"), width),
             Style::default().fg(colors::SECONDARY).bold(),
         )));
-        if body_rows > 0 {
-            for line in preview_body_lines(body, body_rows)
-                .into_iter()
-                .take(body_rows)
-            {
-                if line.width() > width {
-                    lines.push(Line::from(middle(&line.to_string(), width)));
-                } else {
-                    lines.push(line);
-                }
+        let Some(body) = body else { continue };
+        let prefix = &body[..body.floor_char_boundary(2048)];
+        let (preview, _) = preview_body_lines(prefix, rows);
+        for line in preview {
+            if line.width() > width {
+                lines.push(Line::from(middle(&line.to_string(), width)));
+            } else {
+                lines.push(line);
             }
         }
     }

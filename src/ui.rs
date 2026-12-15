@@ -3,7 +3,7 @@ use controls::*;
 mod history;
 mod inspector;
 mod live;
-use crate::app::{App, AppState, FeedbackKind, TRUNCATED_BODY_MARKER, TunnelRequest};
+use crate::app::{App, AppState, FeedbackKind, TunnelRequest};
 use crate::models::{header_value, tunnel_request_source};
 use crate::syntax::JsonHighlighter;
 use crate::text::{input, middle};
@@ -286,10 +286,15 @@ fn tunnel_metadata_summary(
         .and_then(compact_content_type)
         .unwrap_or_else(|| "--".to_string());
 
+    let media = match content_type.as_str() {
+        "application/json" => "JSON",
+        "text/plain" => "text",
+        "text/html" => "HTML",
+        other => other,
+    };
     format!(
-        "{} | type {} | body {}",
+        "{} · {media} · {}",
         format_header_count(header_count),
-        content_type,
         format_body_size(body)
     )
 }
@@ -321,55 +326,49 @@ fn tunnel_response_metadata_summary(request: &TunnelRequest) -> String {
     }
 }
 
-fn try_pretty_json_preview(trimmed_body: &str) -> Option<String> {
-    if !trimmed_body.starts_with('{') && !trimmed_body.starts_with('[') {
-        return None;
+/// Format a bounded prefix. The inline and split previews can each be as
+/// short as one line, where a bare opening brace would hide the actual data.
+fn preview_body_lines(prefix: &str, rows: usize) -> (Vec<Line<'static>>, bool) {
+    if rows == 0 || prefix.is_empty() {
+        return (Vec::new(), !prefix.is_empty());
     }
-
-    serde_json::from_str::<serde_json::Value>(trimmed_body)
-        .ok()
-        .and_then(|value| serde_json::to_string_pretty(&value).ok())
-}
-
-fn format_preview_body(body: &str) -> String {
-    let (body, was_truncated) = body
-        .strip_suffix(TRUNCATED_BODY_MARKER)
-        .map_or((body, false), |body| (body, true));
-    let trimmed = body.trim();
-
-    let mut preview = try_pretty_json_preview(trimmed).unwrap_or_else(|| body.to_string());
-
-    if was_truncated {
-        if !preview.ends_with('\n') {
-            preview.push('\n');
+    let mut lines = JsonHighlighter::highlight_json(prefix);
+    let compact = rows <= 2 && lines.len() > rows && prefix.trim_start().starts_with(['{', '[']);
+    if compact {
+        lines.retain(|line| {
+            line.spans
+                .iter()
+                .any(|span| !matches!(span.content.trim(), "" | "{" | "}" | "[" | "]" | ","))
+        });
+        if lines.is_empty() {
+            return (
+                vec![Line::from(prefix.split_whitespace().collect::<String>())],
+                false,
+            );
         }
-        preview.push_str("...(truncated)");
     }
-
-    preview
-}
-
-fn preview_body_lines(body: Option<&str>, max_lines: usize) -> Vec<Line<'static>> {
-    let Some(body) = body.filter(|body| !body.is_empty()) else {
-        return Vec::new();
-    };
-
-    // The full, scrollable capture is available in Details. Bound per-frame work.
-    let prefix = &body[..body.floor_char_boundary(2048)];
-    let preview = format_preview_body(prefix);
-    let highlighted_lines = JsonHighlighter::highlight_json(&preview);
-    let total_lines = highlighted_lines.len();
-
-    let mut lines: Vec<Line<'static>> = highlighted_lines.into_iter().take(max_lines).collect();
-
-    if total_lines > max_lines {
-        lines.push(Line::from(Span::styled(
-            format!("... {} more lines", total_lines - max_lines),
-            Style::default().fg(colors::MUTED),
-        )));
+    let more = lines.len() > rows;
+    lines.truncate(rows);
+    if compact {
+        for line in &mut lines {
+            if line
+                .spans
+                .first()
+                .is_some_and(|s| s.content.trim().is_empty())
+            {
+                line.spans.remove(0);
+            }
+        }
+        if let Some(last) = lines.last_mut() {
+            if last.spans.last().is_some_and(|s| s.content == ",") {
+                last.spans.pop();
+            }
+            if more {
+                last.spans.push(Span::styled(" …", DIM));
+            }
+        }
     }
-
-    lines
+    (lines, more)
 }
 
 fn tunnel_test_curl(subdomain: Option<&str>) -> Option<String> {
@@ -1013,6 +1012,7 @@ mod tests {
                 r.response_body = Some(format!(
                     r#"{{"error":"billing_queue_unavailable","message":"Invoice queue is full","request_id":"{id}","retry_after":60}}"#
                 ));
+                r.response_body_size = r.response_body.as_ref().map(|body| body.len() as u64);
             }
             a.tunnel_stats.total += 1;
             a.tunnel_stats.record_response(status, ms);
@@ -1727,16 +1727,35 @@ mod tests {
 
         assert_eq!(
             tunnel_metadata_summary(Some(&headers), Some(5)),
-            "1 header | type text/plain | body 5b"
+            "1 header · text · 5b"
         );
     }
 
     #[test]
-    fn format_preview_body_pretty_prints_json() {
-        let preview = format_preview_body(r#"{"name":"Ada","ok":true}"#);
-
-        assert!(preview.contains("\n  \"name\""));
-        assert!(preview.contains("\n  \"ok\""));
+    fn inline_preview_shows_real_fields_even_on_the_shortest_screen() {
+        let mut a = invoice_history();
+        for (width, height) in [(40, 12), (60, 18), (80, 24), (119, 32)] {
+            a.set_viewport(width, height);
+            let text = render_app_to_text(&a, width, height);
+            assert!(text.contains("Request · 2 headers · JSON · 68b"), "{text}");
+            assert!(text.contains("Response · 3 headers · JSON"), "{text}");
+            assert!(
+                text.contains("billing_queue_unavailable") && text.contains("production"),
+                "{text}"
+            );
+        }
+        a.available_update = Some("1.99.0".into());
+        a.set_viewport(40, 12);
+        let text = render_app_to_text(&a, 40, 12);
+        assert!(text.contains("billing_queue_unavailable"), "{text}");
+        a.history_warning = true;
+        a.search_query = "status:503".into();
+        a.set_viewport(120, 20);
+        let text = render_app_to_text(&a, 120, 20);
+        assert!(
+            a.split_open() && text.contains("billing_queue_unavailable"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -1829,13 +1848,21 @@ mod tests {
     }
 
     #[test]
-    fn preview_body_lines_reports_hidden_lines() {
-        let lines: Vec<String> = preview_body_lines(Some(r#"{"name":"Ada","ok":true}"#), 1)
-            .into_iter()
-            .map(String::from)
-            .collect();
-
-        assert_eq!(lines.last().map(String::as_str), Some("... 3 more lines"));
+    fn preview_body_lines_mark_hidden_fields_without_losing_the_first_value() {
+        let body = r#"[{"name":"Ada","ok":true}]"#;
+        let (lines, more) = preview_body_lines(body, 1);
+        assert!(more);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].to_string(), r#""name": "Ada" …"#);
+        let (lines, more) = preview_body_lines(body, 2);
+        assert!(!more);
+        assert_eq!(lines[1].to_string(), r#""ok": true"#);
+        for text in ["{}", "[]", "first\nsecond"] {
+            assert_eq!(
+                preview_body_lines(text, 1).0[0].to_string(),
+                text.lines().next().unwrap()
+            );
+        }
     }
 
     #[test]

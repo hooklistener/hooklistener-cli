@@ -126,10 +126,11 @@ def verify_layouts(frames, tables):
             "Delivery status": ["Failed", "Connection refused by local handler"],
             "Actions": ["Off", "Copy URL", "Copy ID"],
         }
+        demo = frames[f"{size}/Demo data"]["Expanded"]
+        shown = " ".join(span[1] for row in demo for span in row)
+        assert "billing_queue_unavailable" in shown, (size, "Expanded")
         if int(width) >= 120 and int(height) >= 20:
             checks["Expanded"] = ["│", "Response headers", "Same route", "Full details"]
-            demo = frames[f"{size}/Demo data"]["Expanded"]
-            shown = " ".join(span[1] for row in demo for span in row)
             for token in ("req-0005", "Invoice queue is full", "200", "503"):
                 assert token in shown, (size, "Expanded", token)
         for name, expected in checks.items():

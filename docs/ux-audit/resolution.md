@@ -4,7 +4,7 @@
 
 **Delivery safety came first.** A canceled draft cannot become a replay target. A partial body cannot be forwarded manually. The selected request remains the target in an open Actions menu even as newer traffic arrives. The tests below use synthetic captures and isolated local servers.
 
-**All 726 tests passed in both debug and release builds** across 687 unit tests and 39 integration tests. The release runs include all 21 saved-case and 33 tunnel V3 contracts. Formatting and Clippy passed with warnings denied. The 33 release workflow checks passed with Bash 5.3, and the 18 saved-case verification checks passed.
+**All 727 tests passed in both debug and release builds** across 688 unit tests and 39 integration tests. The release runs include all 21 saved-case and 33 tunnel V3 contracts. Formatting and Clippy passed with warnings denied. The 33 release workflow checks passed with Bash 5.3, and the 18 saved-case verification checks passed.
 
 The offline viewer contains 822 terminal frames, 330 command outputs, 80 help pages and 29 CLI probes, including the no-argument task guide. Its build checks the text of critical views at all six sizes, including the last response line, the matching ID, disabled actions and failed deliveries.
 
@@ -14,23 +14,23 @@ Release measurements on Apple Silicon with Rust 1.92.0. The rendering benchmark 
 
 | Workload | Baseline p95 at `b0bab09` | After p95 |
 | --- | ---: | ---: |
-| Tunnel with 500 ordinary rows | 0.055 ms | 0.036 ms |
-| Tunnel with 500 large bodies, unfiltered | 0.051 ms | 0.039 ms |
-| Same bodies with `status:404` missing | 61.659 ms | 0.018 ms |
-| Listen with 500 rows | 0.203 ms | 0.035 ms |
+| Tunnel with 500 ordinary rows | 0.055 ms | 0.035 ms |
+| Tunnel with 500 large bodies, unfiltered | 0.051 ms | 0.034 ms |
+| Same bodies with `status:404` missing | 61.659 ms | 0.021 ms |
+| Listen with 500 rows | 0.203 ms | 0.036 ms |
 | 60,689-byte body, Down and draw | 3.488 ms | 0.028 ms |
-| 233,026-byte body, unchanged | 8.980 ms | 0.033 ms |
+| 233,026-byte body, unchanged | 8.980 ms | 0.024 ms |
 | 233,026-byte body, Down and draw | 13.717 ms | 0.037 ms |
-| Split inspector, 500 rows, 157-byte response, move and draw | — | 0.060 ms |
-| Split inspector, 500 rows, 60,689-byte response, move and draw | — | 0.057 ms |
+| Split inspector, 500 rows, 157-byte response, move and draw | — | 0.056 ms |
+| Split inspector, 500 rows, 60,689-byte response, move and draw | — | 0.058 ms |
 
-Ten large arrivals under the active filter took **1.16 ms**, down from 617.6 ms in the [baseline](evidence.md#baseline-measurements). With a fresh query on each iteration, status, free-text and body misses took 0.035, 0.792 and 0.831 ms at p95 across 500 × 60,689 bytes. Moving between hits in the large detail took 0.033 ms at p95. Alternating widths, which requires reflow, took 3.876 ms. The filter index trades retained bytes for lower query latency.
+Ten large arrivals under the active filter took **1.21 ms**, down from 617.6 ms in the [baseline](evidence.md#baseline-measurements). With a fresh query on each iteration, status, free-text and body misses took 0.037, 0.811 and 0.769 ms at p95 across 500 × 60,689 bytes. Moving between hits in the large detail took 0.030 ms at p95. Alternating widths, which requires reflow, took 3.498 ms. The filter index trades retained bytes for lower query latency.
 
-A Unix pseudo-terminal test scheduled an arrival 15 ms after startup. The row first appeared about 20 ms after the original frame. Three trials each of pre-arrival pin, post-paint pin and open-menu pin chose the intended ID. With a producer offering 2,000 large arrivals, help appeared 4.2–4.5 ms after the key in three trials. Those trials quit while arrivals were still in progress. Timings depend on the machine and workload.
+A Unix pseudo-terminal test scheduled an arrival 15 ms after startup. The row first appeared about 20 ms after the original frame. Three trials each of pre-arrival pin, post-paint pin and open-menu pin chose the intended ID. With a producer offering 2,000 large arrivals, help appeared 4.3–4.5 ms after the key in three trials. Those trials quit while arrivals were still in progress. Timings depend on the machine and workload.
 
 ## Split inspection
 
-The [120×32 snapshot](../../src/snapshots/hooklistener__ui__tests__tunnel_split_inspector_120x32_snapshot.snap) shows two failed invoice deliveries and an earlier success. The [terminal probe](terminal_probe.py) moves to the success with `]]`, opens full details and returns to the same response. All eight terminal scenarios check that the terminal settings, alternate screen and bracketed paste mode are restored. Rust tests also cover the 120×20 threshold, compact layouts, monochrome rendering, response updates, eviction and large Unicode previews.
+The [120×32 snapshot](../../src/snapshots/hooklistener__ui__tests__tunnel_split_inspector_120x32_snapshot.snap) shows two failed invoice deliveries and an earlier success. The [terminal probe](terminal_probe.py) moves to the success with `]]`, opens full details and returns to the same response. All eight terminal scenarios check that the terminal settings, alternate screen and bracketed paste mode are restored. Rust tests also cover the 120×20 threshold, compact layouts, monochrome rendering, response updates, eviction and large Unicode previews. A 40×12 preview keeps the invoice error visible even when only one body line fits. The highlighter keeps fields after escaped Windows path separators on separate lines.
 
 ## Delivery and selection
 

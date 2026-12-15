@@ -147,26 +147,22 @@ impl JsonHighlighter {
 
     /// Parse a JSON string starting from a quote
     fn parse_string(chars: &[char], start: usize) -> (String, usize) {
-        let mut result = String::new();
-        let mut i = start;
-
-        if i < chars.len() && chars[i] == '"' {
-            result.push(chars[i]);
-            i += 1;
-
-            while i < chars.len() {
-                let ch = chars[i];
-                result.push(ch);
-
-                if ch == '"' && (i == start + 1 || chars[i - 1] != '\\') {
-                    i += 1;
+        let mut end = start + 1;
+        while end < chars.len() {
+            match chars[end] {
+                '"' => {
+                    end += 1;
                     break;
                 }
-                i += 1;
+                // Consume each escaped character with its backslash. An even
+                // run of backslashes leaves the following quote unescaped.
+                '\\' if chars.get(end + 1).is_some_and(|&ch| ch != '\n') => end += 2,
+                // Malformed or partial input must still respect line breaks.
+                '\n' => break,
+                _ => end += 1,
             }
         }
-
-        (result, i)
+        (chars[start..end].iter().collect(), end)
     }
 
     /// Parse a number starting from the current position
@@ -310,6 +306,23 @@ mod tests {
         let json_array = r#"[{"id": 1}, {"id": 2}, {"id": 3}]"#;
         let lines = JsonHighlighter::highlight_json(json_array);
         assert!(!lines.is_empty());
+    }
+
+    #[test]
+    fn backslashes_before_a_quote_keep_the_next_field_on_its_own_line() {
+        let json = r#"{"folder":"C:\\","message":"say \"hello\"","ok":true}"#;
+        let lines = JsonHighlighter::highlight_json(json);
+        let text: Vec<_> = lines.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            text.join("\n"),
+            JsonHighlighter::format_json_for_display(json)
+        );
+        assert!(text.iter().all(|line| !line.contains('\n')), "{text:?}");
+        assert_eq!(text.len(), 5);
+        let partial = "{\n  \"broken\": \"partial\\\nnext";
+        let lines = JsonHighlighter::highlight_json(partial);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[2].to_string(), "next");
     }
 
     #[test]
