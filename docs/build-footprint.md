@@ -169,17 +169,12 @@ Local validation for the initial measurements passed:
 - Cargo Machete: no unused direct dependencies.
 - Six measurement-tool tests and 29 release-workflow contract tests.
 
-Cargo Audit exited 0, but **the security audit is not warning-free**:
-
-- `lru 0.16.4`, through `ratatui-core 0.1.0`, has panic-safety advisory
-  [RUSTSEC-2026-0253](https://rustsec.org/advisories/RUSTSEC-2026-0253).
-  The fix is in `lru >= 0.18.2`, outside Ratatui's current `0.16` requirement.
-- The lockfile contains yanked `der 0.8.0` (not in this Linux build's active
-  dependency graph).
-
-Both versions also occur in the baseline lockfile; this patch introduces
-neither warning and adds no audit ignores. Resolve them in a separate
-transitive-dependency update before treating the release audit as clean.
+The initial measurements used a lockfile that triggered warnings for
+`lru 0.16.4` and the yanked `der 0.8.0`. The updated lockfile resolves
+`ratatui-core 0.1.2` with `lru 0.18.5` and uses `der 0.8.3`. Run the audit
+again when validating a release because the advisory database changes
+independently of the build. The current audit still reports
+[the maintenance warning for Chrono](https://rustsec.org/advisories/RUSTSEC-2026-0543.html).
 
 The measurement tool's fast unit tests run in CI; expensive footprint
 measurements are opt-in. Existing CI builds continue to cover Linux, both
