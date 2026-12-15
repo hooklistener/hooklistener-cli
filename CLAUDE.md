@@ -113,10 +113,11 @@ Releases are driven by `.github/workflows/release.yml` and `release.toml`
 `homebrew-tap/`. `scripts/release_workflow_contract_test.py` validates the
 workflow contracts and runs in CI.
 
-Publishing credentials (`CARGO_REGISTRY_TOKEN`, `NPM_TOKEN`, and
-`HOMEBREW_TAP_TOKEN`) are intentionally repository-level Actions secrets. The
-owner-approved policy permits solo-maintainer releases; an empty `release`
-environment-secret list alone is not a release blocker. Follow the current
+The `hooklistener` npm package trusts GitHub Actions OIDC from `release.yml`
+in the `release` environment. Keep npm tokens out of the workflow.
+`CARGO_REGISTRY_TOKEN` and `HOMEBREW_TAP_TOKEN` are repository-level Actions
+secrets. The solo-maintainer policy allows an empty `release`
+environment-secret list. Follow the current
 controls in `CONTRIBUTING.md`, including required CI checks, tag-only release
 deployments, and immutable release tags. Do not change credentials or protections
 to reconcile stale documentation.

@@ -4,7 +4,7 @@
 
 **Delivery safety came first.** A canceled draft cannot become a replay target. A partial body cannot be forwarded manually. The selected request remains the target in an open Actions menu even as newer traffic arrives. The tests below use synthetic captures and isolated local servers.
 
-**All 727 tests passed in both debug and release builds** across 688 unit tests and 39 integration tests. The release runs include all 21 saved-case and 33 tunnel V3 contracts. Formatting and Clippy passed with warnings denied. The 33 release workflow checks passed with Bash 5.3, and the 18 saved-case verification checks passed.
+**All 727 tests passed in both debug and release builds** across 688 unit tests and 39 integration tests. The release runs include all 21 saved-case and 33 tunnel V3 contracts. Formatting and Clippy passed with warnings denied. The 35 release workflow checks passed with Bash 5.3, and the 18 saved-case verification checks passed.
 
 The offline viewer contains 822 terminal frames, 330 command outputs, 80 help pages and 29 CLI probes, including the no-argument task guide. Its build checks the text of critical views at all six sizes, including the last response line, the matching ID, disabled actions and failed deliveries.
 

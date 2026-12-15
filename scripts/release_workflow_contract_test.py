@@ -783,6 +783,7 @@ class NpmPublishArtifactTest(unittest.TestCase):
                     from pathlib import Path
                     import sys
 
+                    assert os.environ["NPM_CONFIG_USERCONFIG"] == "/dev/null"
                     Path(os.environ["HOOKLISTENER_NPM_INVOCATION"]).write_text(
                         json.dumps(sys.argv[1:]),
                         encoding="utf-8",
@@ -794,27 +795,29 @@ class NpmPublishArtifactTest(unittest.TestCase):
             fake_npm.chmod(0o755)
 
             env = os.environ.copy()
+            for key in ("NODE_AUTH_TOKEN", "NPM_TOKEN", "NPM_ID_TOKEN"):
+                env.pop(key, None)
             env.update(
                 {
                     "HOOKLISTENER_NPM_INVOCATION": str(invocation),
-                    "NODE_AUTH_TOKEN": "fixture-token",
+                    "GITHUB_ACTIONS": "true",
+                    "ACTIONS_ID_TOKEN_REQUEST_URL": "https://example.invalid/oidc",
+                    "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "fixture-request",
                     "PATH": f"{bin_dir}{os.pathsep}{env['PATH']}",
                 }
             )
-            result = subprocess.run(
-                [
-                    "bash",
-                    str(NPM_PUBLISH_SCRIPT),
-                    version,
-                    str(tarball),
-                    integrity,
-                ],
-                cwd=ROOT,
-                env=env,
-                check=False,
-                capture_output=True,
-                text=True,
-            )
+
+            def publish(checksum: str, **overrides: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    ["bash", str(NPM_PUBLISH_SCRIPT), version, str(tarball), checksum],
+                    cwd=ROOT,
+                    env={**env, **overrides},
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+
+            result = publish(integrity)
             self.assertEqual(
                 result.returncode,
                 0,
@@ -833,26 +836,32 @@ class NpmPublishArtifactTest(unittest.TestCase):
                     "--access",
                     "public",
                     "--ignore-scripts",
+                    "--registry=https://registry.npmjs.org",
+                    "--provenance",
                 ],
             )
 
             invocation.unlink()
-            rejected = subprocess.run(
-                [
-                    "bash",
-                    str(NPM_PUBLISH_SCRIPT),
-                    version,
-                    str(tarball),
-                    "sha512-" + "A" * 88,
-                ],
-                cwd=ROOT,
-                env=env,
-                check=False,
-                capture_output=True,
-                text=True,
-            )
+            rejected = publish("sha512-" + "A" * 88)
             self.assertNotEqual(rejected.returncode, 0)
             self.assertFalse(invocation.exists())
+            for key in (
+                "GITHUB_ACTIONS",
+                "ACTIONS_ID_TOKEN_REQUEST_URL",
+                "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+            ):
+                with self.subTest(missing=key):
+                    rejected = publish(integrity, **{key: ""})
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertIn("id-token: write", rejected.stdout)
+                    self.assertFalse(invocation.exists())
+            for key in ("NPM_TOKEN", "NODE_AUTH_TOKEN", "NPM_ID_TOKEN"):
+                with self.subTest(unexpected=key):
+                    rejected = publish(integrity, **{key: "fixture-override"})
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertIn("explicit npm tokens", rejected.stdout)
+                    self.assertNotIn("fixture-override", rejected.stderr + rejected.stdout)
+                    self.assertFalse(invocation.exists())
             self.assertEqual(package_json.read_bytes(), package_before)
 
 
@@ -1148,6 +1157,33 @@ class ReleaseWorkflowTest(unittest.TestCase):
             gate_command,
             source(ROOT / "docs/tunnel-phase1-conformance.md"),
         )
+
+    def test_npm_trust_is_scoped_to_the_release_workflow(self) -> None:
+        publish = job_body(self.release, "publish-npm")
+        self.assertIn("runs-on: ubuntu-latest", publish)
+        self.assertIn("environment: release", publish)
+        self.assertIn("      id-token: write", publish)
+        self.assertIn("persist-credentials: false", publish)
+        self.assertNotIn("registry-url:", publish)
+        self.assertNotIn("secrets.", publish)
+        for token in ("NPM_TOKEN", "NODE_AUTH_TOKEN", "NPM_ID_TOKEN"):
+            self.assertNotIn(token, self.release)
+        # The existing GitHub artifact attestation also needs an OIDC identity.
+        self.assertIn("      id-token: write", job_body(self.release, "release"))
+        self.assertEqual(self.release.count("id-token: write"), 2)
+        self.assertNotIn("id-token: write", self.ci)
+
+    def test_npm_verification_and_publish_use_the_same_pinned_toolchain(self) -> None:
+        for workflow, job in (
+            (self.ci, "test"),
+            (self.release, "verify"),
+            (self.release, "publish-npm"),
+        ):
+            with self.subTest(job=job):
+                body = job_body(workflow, job)
+                self.assertIn("node-version: 24.24.0", body)
+                self.assertIn('test "$(npm --version)" = "11.21.3"', body)
+                self.assertIn("package-manager-cache: false", body)
 
     def test_npm_publishes_the_integrity_checked_tarball(self) -> None:
         body = job_body(self.release, "publish-npm")
