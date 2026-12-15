@@ -248,6 +248,9 @@ pub fn error_hint(err: &anyhow::Error) -> Option<&str> {
             "Run `hooklistener login` to re-authenticate, or set HOOKLISTENER_TOKEN for noninteractive use.",
         );
     }
+    if message.contains("hooklistener anon tunnel") {
+        return None;
+    }
     if message.contains("No organization selected") {
         return Some(
             "Run `hooklistener org use <organization-id>`, pass --org, or set HOOKLISTENER_ORG.",
@@ -261,6 +264,8 @@ pub fn error_hint(err: &anyhow::Error) -> Option<&str> {
 
 pub fn error_code(err: &anyhow::Error) -> String {
     if let Some(error) = err.downcast_ref::<TunnelLifecycleError>() {
+        error.code().to_string()
+    } else if let Some(error) = err.downcast_ref::<crate::target_policy::TargetPolicyError>() {
         error.code().to_string()
     } else if let Some(error) = err.downcast_ref::<PlanLimitError>() {
         error.code().to_string()

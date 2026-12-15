@@ -24,17 +24,75 @@ use crate::tunnel::framing::{
 use crate::tunnel::http::TrustedForwardedHeaders;
 use crate::tunnel::limits::{
     LEGACY_MAX_REQUEST_BODY_BYTES, LEGACY_MAX_RESPONSE_BODY_BYTES,
-    LEGACY_MAX_RESPONSE_HEADER_BYTES, TUNNEL_MAX_FRAME_BYTES, TUNNEL_MAX_RESPONSE_HEADERS,
-    TunnelLimits, tunnel_websocket_config,
+    LEGACY_MAX_RESPONSE_HEADER_BYTES, LOCAL_WORK_MAX_COUNT, TUNNEL_MAX_FRAME_BYTES,
+    TUNNEL_MAX_RESPONSE_HEADERS, TunnelLimits, tunnel_websocket_config,
 };
 use crate::tunnel::preview::bounded_control_neutral_log_text;
 use crate::tunnel::relay::{RelayRuntime, complete_tunnel_worker, reap_ready_tunnel_workers};
 use crate::tunnel::writer::PriorityWriter;
 use crate::tunnel::{
-    ReconnectConfig, TunnelEvent, build_ws_url, calculate_backoff, is_fatal_error,
-    redact_access_token, websocket_endpoint,
+    ReconnectConfig, SessionLimits, SessionSettings, TunnelEvent, build_ws_url, calculate_backoff,
+    is_fatal_error, redact_access_token, websocket_endpoint,
 };
 use crate::tunnel_v3;
+
+pub(super) fn tunnel_join_error(code: Option<&str>, reason: &str) -> anyhow::Error {
+    match code {
+        Some(code @ ("assigned_url_in_use" | "tunnel_unavailable")) => {
+            anyhow!("Relay handshake rejected ({code}): {reason}")
+        }
+        _ => anyhow!("Tunnel join failed: {reason}"),
+    }
+}
+
+// Keep values unavailable on older services unknown. Use the validated
+// transport limits, including local ceilings, rather than raw server JSON.
+fn session_settings(
+    response: &serde_json::Value,
+    streaming: Option<tunnel_v3::StreamingLimits>,
+    framed: TunnelLimits,
+    replay_buffered: bool,
+) -> SessionSettings {
+    let limits = match streaming {
+        Some(limits) => SessionLimits {
+            max_request_body_bytes: limits.max_request_body_bytes,
+            max_response_body_bytes: limits.max_response_body_bytes,
+            max_active_local_forwards: Some(
+                limits.max_active_local_forwards.min(LOCAL_WORK_MAX_COUNT),
+            ),
+            request_timeout_ms: Some(limits.request_timeout_ms),
+        },
+        None => SessionLimits {
+            max_request_body_bytes: framed.max_request_body_bytes,
+            max_response_body_bytes: framed.max_response_body_bytes,
+            max_active_local_forwards: Some(LOCAL_WORK_MAX_COUNT),
+            request_timeout_ms: None,
+        },
+    };
+    let assigned = response
+        .get("assigned")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    SessionSettings {
+        assigned,
+        limits,
+        capture_mode: if streaming.is_some() {
+            response
+                .pointer("/streaming/capture_mode")
+                .and_then(|mode| mode.as_str())
+                .map(str::to_owned)
+        } else {
+            Some("store_then_forward".into())
+        },
+        offline_behavior: match response.get("offline_behavior").and_then(|v| v.as_str()) {
+            Some("reject") => Some("reject"),
+            Some("buffer") => Some("buffer"),
+            _ => None,
+        },
+        buffered_count: response.get("buffered_count").and_then(|v| v.as_u64()),
+        replay_buffered: replay_buffered && !assigned,
+    }
+}
 
 /// HTTP Tunnel forwarder - connects to /tunnel endpoint and forwards HTTP requests
 #[derive(Clone)]
@@ -44,9 +102,10 @@ pub struct TunnelForwarder {
     local_port: u16,
     target: TargetPolicy,
     org_id: Option<String>,
-    slug: Option<String>,
+    route: super::UrlChoice,
     pub(crate) base_url: String,
     event_tx: mpsc::Sender<TunnelEvent>,
+    pub(crate) capture_replay: bool,
     replay_buffered: bool,
     pub(crate) presentation_drops: Arc<AtomicUsize>,
     pub(crate) resume_session_id: Arc<Mutex<Option<String>>>,
@@ -70,7 +129,7 @@ impl TunnelForwarder {
         local_port: u16,
         target: TargetPolicy,
         org_id: Option<String>,
-        slug: Option<String>,
+        route: super::UrlChoice,
         event_tx: mpsc::Sender<TunnelEvent>,
         replay_buffered: bool,
     ) -> Self {
@@ -83,9 +142,10 @@ impl TunnelForwarder {
             local_port,
             target,
             org_id,
-            slug,
+            route,
             base_url,
             event_tx,
+            capture_replay: false,
             replay_buffered,
             presentation_drops: Arc::new(AtomicUsize::new(0)),
             resume_session_id: Arc::new(Mutex::new(None)),
@@ -120,6 +180,31 @@ impl TunnelForwarder {
             .trusted_forwarded_headers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = headers;
+    }
+
+    fn replay_input(
+        &self,
+        id: &str,
+        method: &str,
+        path: &str,
+        query: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> Option<super::replay::ReplayInput> {
+        if !self.capture_replay {
+            return None;
+        }
+        let trusted = self.trusted_forwarded_headers.lock().ok()?.clone();
+        super::replay::ReplayInput::capture(
+            &self.target,
+            trusted,
+            id,
+            method,
+            path,
+            query,
+            headers,
+            body,
+        )
     }
 
     /// Adds the trusted proxy headers for the current session to a local request.
@@ -216,7 +301,7 @@ impl TunnelForwarder {
         } else {
             let plan = serde_json::json!({
                 "mode": DIRECT_RESPONSE_MODE,
-                "route": {"organization_id": &self.org_id, "slug": &self.slug},
+                "route": self.route.relay_route(self.org_id.as_deref()),
                 "target": self.target.plan(),
             });
             api::issue_relay_ticket(&access_token, &self.base_url, &plan).await?
@@ -273,14 +358,14 @@ impl TunnelForwarder {
         let join_payload = tunnel_join_payload_for_version(
             self.local_port,
             self.org_id.as_deref(),
-            self.slug.as_deref(),
+            self.route.slug(),
             resume_token.as_deref(),
             protocol_version,
         );
 
         if resume_token.is_some() {
             info!("Resuming canonical tunnel session");
-        } else if let Some(slug) = &self.slug {
+        } else if let Some(slug) = self.route.slug() {
             info!(slug = %slug, "Requesting static tunnel");
         }
 
@@ -391,7 +476,7 @@ impl TunnelForwarder {
                                     .resume_session_id
                                     .lock()
                                     .map_err(|_| anyhow!("Tunnel resume state is unavailable"))? =
-                                    Some(session_id);
+                                    Some(session_id.clone());
                                 self.record_public_host(response);
 
                                 let subdomain = response
@@ -423,6 +508,14 @@ impl TunnelForwarder {
                                 let _ = self
                                     .event_tx
                                     .send(TunnelEvent::TunnelEstablished {
+                                        session_id,
+                                        protocol_version,
+                                        settings: session_settings(
+                                            response,
+                                            streaming_limits,
+                                            tunnel_limits,
+                                            is_static && self.replay_buffered,
+                                        ),
                                         subdomain,
                                         tunnel_id,
                                         is_static,
@@ -443,7 +536,11 @@ impl TunnelForwarder {
                                     .event_tx
                                     .send(TunnelEvent::ConnectionError(reason.clone()))
                                     .await;
-                                return Err(anyhow!("Tunnel join failed: {}", reason));
+                                let code = msg
+                                    .payload
+                                    .pointer("/response/code")
+                                    .and_then(|code| code.as_str());
+                                return Err(tunnel_join_error(code, &reason));
                             }
                         }
                     }

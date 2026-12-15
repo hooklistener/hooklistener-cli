@@ -138,13 +138,13 @@ fn tunnel_lifecycle_event_output_neutralizes_every_remote_text_field() {
         sequence: 1,
         fence: None,
         event_type: "opened\n[OK]\u{1b}]52;c;x\u{7}".to_string(),
-        metadata: serde_json::json!({}),
+        metadata: serde_json::json!({"status_code":500, "error_code":"failed\nforged"}),
         created_at: "2026-07-20T00:00:00Z".to_string(),
     };
 
     assert_eq!(
         format_tunnel_lifecycle_event(&event),
-        r"7  opened\n[OK]\u{1b}]52;c;x\u{7}  capture=capture\rforged  attempt=delivery\u{9b}2J"
+        r"7  opened\n[OK]\u{1b}]52;c;x\u{7}  capture=capture\rforged  attempt=delivery\u{9b}2J  HTTP 500  error=failed\nforged"
     );
 }
 
@@ -238,6 +238,8 @@ fn organization_use_output_neutralizes_control_characters() {
 fn static_tunnel_and_anon_output_neutralize_server_supplied_values() {
     let created = api::StaticTunnelCreateResponse {
         static_tunnel: api::StaticTunnelSummary {
+            buffered_count: None,
+            offline_behavior: None,
             id: "st\u{9b}2J".to_string(),
             slug: HOSTILE_TEXT.to_string(),
             name: Some(HOSTILE_TEXT.to_string()),
@@ -654,9 +656,64 @@ fn parsed_tunnel_target(args: &[&str]) -> TunnelTarget {
         Commands::Tunnel {
             action: Some(TunnelAction::Start(action_target) | TunnelAction::Prepare(action_target)),
             target,
-        } => target.merge(action_target).resolve(),
+        } => target.merge(action_target).unwrap().resolve(),
         _ => panic!("expected a tunnel target command"),
     }
+}
+
+#[test]
+fn assigned_url_preference_is_only_sent_for_automatic_signed_in_tunnels() {
+    use crate::tunnel::UrlChoice;
+    let default = parsed_tunnel_target(&["hooklistener", "tunnel", "3000"]).route();
+    assert_eq!(default, UrlChoice::Automatic);
+    assert_eq!(
+        default.relay_route(Some("org")),
+        serde_json::json!({
+            "organization_id": "org", "slug": null, "prefer_assigned": true
+        })
+    );
+    assert!(default.relay_route(None).get("prefer_assigned").is_none());
+    for args in [
+        vec!["hooklistener", "tunnel", "--ephemeral", "start", "9000"],
+        vec!["hooklistener", "tunnel", "prepare", "--ephemeral"],
+        vec!["hooklistener", "tunnel", "9000", "--ephemeral"],
+    ] {
+        let route = parsed_tunnel_target(&args).route();
+        assert_eq!(route, UrlChoice::Ephemeral);
+        assert!(
+            route
+                .relay_route(Some("org"))
+                .get("prefer_assigned")
+                .is_none()
+        );
+    }
+    let named = parsed_tunnel_target(&["hooklistener", "tunnel", "--slug", "custom"]).route();
+    assert_eq!(
+        named.relay_route(Some("org")),
+        serde_json::json!({
+            "organization_id": "org", "slug": "custom"
+        })
+    );
+    assert!(
+        Cli::try_parse_from(["hooklistener", "tunnel", "--slug", "custom", "--ephemeral"]).is_err()
+    );
+    let cli = Cli::try_parse_from([
+        "hooklistener",
+        "tunnel",
+        "--ephemeral",
+        "start",
+        "--slug",
+        "custom",
+    ])
+    .unwrap();
+    let Some(Commands::Tunnel {
+        action: Some(TunnelAction::Start(child)),
+        target,
+    }) = cli.command
+    else {
+        panic!("expected start")
+    };
+    assert!(target.merge(child).is_err());
 }
 
 #[test]
@@ -704,7 +761,10 @@ fn tunnel_lifecycle_subcommands_preserve_default_start_syntax() {
         Some(Commands::Tunnel {
             action: None,
             target: TunnelTargetArgs {
-                port: Some(4000),
+                local: crate::commands::tunnel::LocalTargetArgs {
+                    port: Some(4000),
+                    ..
+                },
                 ..
             }
         })
@@ -796,7 +856,7 @@ fn anonymous_tunnel_claim_and_detach_commands_parse_explicit_credentials() {
         anonymous.command,
         Some(Commands::Anon {
             action: AnonAction::Tunnel {
-                port: 4000,
+                local: crate::commands::tunnel::LocalTargetArgs { port: Some(4000), .. },
                 name: Some(name),
                 ttl,
                 ..
@@ -820,7 +880,7 @@ fn anonymous_tunnel_claim_and_detach_commands_parse_explicit_credentials() {
         Some(Commands::Anon {
             action: AnonAction::Claim {
                 route_id,
-                token,
+                token: Some(token),
                 org: Some(org),
             }
         }) if route_id == "route-123" && token == "hkac_secret" && org == "org-123"
@@ -1751,7 +1811,10 @@ fn tunnel_activate_is_alias_of_start() {
         cli.command,
         Some(Commands::Tunnel {
             action: Some(TunnelAction::Start(TunnelTargetArgs {
-                port: Some(5000),
+                local: crate::commands::tunnel::LocalTargetArgs {
+                    port: Some(5000),
+                    ..
+                },
                 ..
             })),
             ..
@@ -3706,14 +3769,48 @@ fn listen_forward_failed_receipt_reports_webhook_rejected_before_forwarding() {
 #[test]
 fn tunnel_established_event_includes_public_url_and_resource() {
     let event = TunnelEvent::TunnelEstablished {
+        session_id: "session-1".into(),
+        protocol_version: 3,
+        settings: crate::tunnel::SessionSettings {
+            assigned: true,
+            capture_mode: Some("metadata_only".into()),
+            limits: crate::tunnel::SessionLimits {
+                max_request_body_bytes: 1048576,
+                max_response_body_bytes: 100000000,
+                max_active_local_forwards: Some(8),
+                request_timeout_ms: Some(80000),
+            },
+            offline_behavior: Some("reject"),
+            buffered_count: Some(0),
+            replay_buffered: false,
+        },
         subdomain: "plant-07.hook.events".to_string(),
         tunnel_id: "tun_123".to_string(),
-        is_static: false,
+        is_static: true,
     };
-    let receipt = tunnel_event_receipt(&event, "localhost", 3000, Some("org_123"), None);
+    let receipt = tunnel_event_receipt(
+        "http://localhost:3000",
+        &event,
+        "localhost",
+        3000,
+        Some("org_123"),
+        None,
+    );
 
     assert_eq!(receipt["type"], "receipt");
     assert_eq!(receipt["event"], "tunnel_established");
+    assert_eq!(receipt["session_id"], "session-1");
+    assert_eq!(receipt["assigned"], true);
+    assert_eq!(receipt["protocol_version"], 3);
+    assert_eq!(receipt["capture_mode"], "metadata_only");
+    assert_eq!(
+        receipt["session_resource_uri"],
+        "hooklistener://tunnel/sessions/session-1"
+    );
+    assert_eq!(receipt["limits"]["max_request_body_bytes"], 1048576);
+    assert_eq!(receipt["offline_behavior"], "reject");
+    assert_eq!(receipt["buffered_count"], 0);
+    assert_eq!(receipt["replay_buffered"], false);
     assert_eq!(receipt["resource_uri"], "hooklistener://tunnels/tun_123");
     assert_eq!(receipt["public_url"], "https://plant-07.hook.events");
     assert_eq!(receipt["local_target_url"], "http://localhost:3000");
@@ -3726,6 +3823,7 @@ fn tunnel_request_event_includes_local_target_and_request_resource() {
     headers.insert("content-type".to_string(), "application/json".to_string());
     headers.insert("authorization".to_string(), "Bearer secret".to_string());
     let event = TunnelEvent::RequestReceived {
+        body_size: Some(11),
         request_id: "req_123".to_string(),
         method: "POST".to_string(),
         path: "webhooks/github".to_string(),
@@ -3734,7 +3832,14 @@ fn tunnel_request_event_includes_local_target_and_request_resource() {
         query_string: "delivery=abc".to_string(),
         replay: false,
     };
-    let receipt = tunnel_event_receipt(&event, "127.0.0.1", 8080, None, Some("dev"));
+    let receipt = tunnel_event_receipt(
+        "http://127.0.0.1:8080",
+        &event,
+        "127.0.0.1",
+        8080,
+        None,
+        Some("dev"),
+    );
 
     assert_eq!(receipt["event"], "request_received");
     assert_eq!(receipt["resource_uri"], "hooklistener://requests/req_123");
@@ -3760,6 +3865,7 @@ fn tunnel_request_event_redacts_sensitive_headers() {
         ("content-type".to_string(), "application/json".to_string()),
     ]);
     let event = TunnelEvent::RequestReceived {
+        body_size: None,
         request_id: "req_secure".to_string(),
         method: "POST".to_string(),
         path: "/webhook".to_string(),
@@ -3769,9 +3875,17 @@ fn tunnel_request_event_redacts_sensitive_headers() {
         replay: false,
     };
 
-    let receipt = tunnel_event_receipt(&event, "127.0.0.1", 8080, None, None);
+    let receipt = tunnel_event_receipt(
+        "http://127.0.0.1:8080",
+        &event,
+        "127.0.0.1",
+        8080,
+        None,
+        None,
+    );
 
     assert_eq!(receipt["headers"]["authorization"], "[REDACTED]");
+    assert!(receipt["body_size"].is_null());
     assert_eq!(receipt["headers"]["cookie"], "[REDACTED]");
     assert_eq!(receipt["headers"]["x-api-key"], "[REDACTED]");
     assert_eq!(receipt["headers"]["content-type"], "application/json");
@@ -3783,6 +3897,8 @@ fn tunnel_request_event_redacts_sensitive_headers() {
 #[test]
 fn tunnel_response_event_redacts_sensitive_headers() {
     let event = TunnelEvent::RequestForwarded {
+        response_body_size: 873,
+        replay_input: None,
         request_id: "req_secure".to_string(),
         status: 200,
         duration_ms: 10,
@@ -3797,8 +3913,16 @@ fn tunnel_response_event_redacts_sensitive_headers() {
         response_body: None,
     };
 
-    let receipt = tunnel_event_receipt(&event, "127.0.0.1", 8080, None, None);
+    let receipt = tunnel_event_receipt(
+        "http://127.0.0.1:8080",
+        &event,
+        "127.0.0.1",
+        8080,
+        None,
+        None,
+    );
 
+    assert_eq!(receipt["response_body_size"], 873);
     assert_eq!(receipt["response_headers"]["set-cookie"], "[REDACTED]");
     assert_eq!(receipt["response_headers"]["x-auth-token"], "[REDACTED]");
     assert_eq!(
@@ -3813,7 +3937,9 @@ fn tunnel_response_event_redacts_sensitive_headers() {
 #[test]
 fn request_received_receipt_redacts_query_secrets() {
     let receipt = tunnel_event_receipt(
+        "http://127.0.0.1:3000",
         &TunnelEvent::RequestReceived {
+            body_size: None,
             request_id: "req-1".into(),
             method: "GET".into(),
             path: "/hook".into(),
@@ -3845,7 +3971,9 @@ fn request_received_receipt_redacts_query_secrets() {
 #[test]
 fn request_received_receipt_keeps_harmless_query_verbatim() {
     let receipt = tunnel_event_receipt(
+        "http://localhost:3000",
         &TunnelEvent::RequestReceived {
+            body_size: None,
             request_id: "req-2".into(),
             method: "POST".into(),
             path: "/hook".into(),
@@ -4053,7 +4181,14 @@ fn buffered_summary_event_receipt_includes_count_and_oldest() {
         oldest_captured_at: Some("2026-07-14T09:00:00Z".to_string()),
     };
 
-    let receipt = tunnel_event_receipt(&event, "localhost", 3000, None, None);
+    let receipt = tunnel_event_receipt(
+        "http://localhost:3000",
+        &event,
+        "localhost",
+        3000,
+        None,
+        None,
+    );
 
     assert_eq!(receipt["event"], "buffered_summary");
     assert_eq!(receipt["count"], 3);
@@ -4067,7 +4202,14 @@ fn buffered_replayed_event_receipt_includes_status() {
         status: 204,
     };
 
-    let receipt = tunnel_event_receipt(&event, "localhost", 3000, None, None);
+    let receipt = tunnel_event_receipt(
+        "http://localhost:3000",
+        &event,
+        "localhost",
+        3000,
+        None,
+        None,
+    );
 
     assert_eq!(receipt["event"], "buffered_replayed");
     assert_eq!(receipt["capture_id"], "cap_123");
@@ -4082,7 +4224,14 @@ fn buffered_replay_failed_event_receipt_includes_reason() {
         reason: "local_unreachable".to_string(),
     };
 
-    let receipt = tunnel_event_receipt(&event, "localhost", 3000, None, None);
+    let receipt = tunnel_event_receipt(
+        "http://localhost:3000",
+        &event,
+        "localhost",
+        3000,
+        None,
+        None,
+    );
 
     assert_eq!(receipt["event"], "buffered_replay_failed");
     assert_eq!(receipt["capture_id"], "cap_123");
@@ -4092,6 +4241,7 @@ fn buffered_replay_failed_event_receipt_includes_reason() {
 #[test]
 fn tunnel_request_event_marks_replay() {
     let event = TunnelEvent::RequestReceived {
+        body_size: None,
         request_id: "cap_456".to_string(),
         method: "POST".to_string(),
         path: "/webhook".to_string(),
@@ -4101,7 +4251,14 @@ fn tunnel_request_event_marks_replay() {
         replay: true,
     };
 
-    let receipt = tunnel_event_receipt(&event, "localhost", 3000, None, None);
+    let receipt = tunnel_event_receipt(
+        "http://localhost:3000",
+        &event,
+        "localhost",
+        3000,
+        None,
+        None,
+    );
 
     assert_eq!(receipt["event"], "request_received");
     assert_eq!(receipt["replay"], true);
@@ -4110,7 +4267,14 @@ fn tunnel_request_event_marks_replay() {
 #[test]
 fn tunnel_stream_gap_is_recoverable_and_does_not_affect_delivery() {
     let event = TunnelEvent::StreamGap { dropped_events: 7 };
-    let receipt = tunnel_event_receipt(&event, "127.0.0.1", 8080, None, None);
+    let receipt = tunnel_event_receipt(
+        "http://127.0.0.1:8080",
+        &event,
+        "127.0.0.1",
+        8080,
+        None,
+        None,
+    );
 
     assert_eq!(receipt["event"], "stream_gap");
     assert_eq!(receipt["status"], "recoverable");
@@ -4192,4 +4356,158 @@ fn command_output_inbox_snapshot() {
     assert_no_emoji(&output);
     assert_no_ansi_escape(&output);
     insta::assert_snapshot!("command_output_inbox", output);
+}
+
+#[test]
+fn tunnel_rejects_mixed_url_and_host_flags_across_subcommands() {
+    for argv in [
+        [
+            "hooklistener",
+            "tunnel",
+            "--target",
+            "https://localhost/base",
+            "start",
+            "--port",
+            "4000",
+        ],
+        [
+            "hooklistener",
+            "tunnel",
+            "--host",
+            "localhost",
+            "prepare",
+            "--target",
+            "https://localhost/base",
+        ],
+    ] {
+        match Cli::try_parse_from(argv).unwrap().command.unwrap() {
+            Commands::Tunnel {
+                action: Some(TunnelAction::Start(action) | TunnelAction::Prepare(action)),
+                target,
+            } => assert!(target.merge(action).is_err()),
+            _ => panic!("expected a tunnel target command"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn tunnel_targets_support_port_shortcuts_ipv6_and_https() {
+    assert_eq!(
+        parsed_tunnel_target(&["hooklistener", "tunnel", "4567"]).port,
+        4567
+    );
+    for host in ["::1", "[::1]"] {
+        let target = parsed_tunnel_target(&["hooklistener", "tunnel", "prepare", "--host", host]);
+        let policy = target.policy().await.unwrap();
+        assert_eq!(policy.plan().host, "::1");
+        assert_eq!(policy.display_url(), "http://[::1]:3000");
+        assert_eq!(policy.plan().pinned_addresses, ["::1"]);
+    }
+    let target = parsed_tunnel_target(&[
+        "hooklistener",
+        "tunnel",
+        "--target",
+        "https://127.0.0.1:9443/hook",
+        "start",
+    ]);
+    let policy = target.policy().await.unwrap();
+    assert_eq!(policy.plan().scheme, "https");
+    assert_eq!(
+        policy.request_url("/invoices", None).unwrap().as_str(),
+        "https://127.0.0.1:9443/hook/invoices"
+    );
+    assert!(
+        Cli::try_parse_from([
+            "hooklistener",
+            "tunnel",
+            "--target",
+            "http://localhost",
+            "--port",
+            "80"
+        ])
+        .is_err()
+    );
+    let bad = parsed_tunnel_target(&[
+        "hooklistener",
+        "tunnel",
+        "--target",
+        "https://user:pass@localhost",
+    ]);
+    assert!(bad.policy().await.is_err());
+}
+
+#[tokio::test]
+async fn tunnel_forwards_to_the_ipv6_loopback_socket() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = match tokio::net::TcpListener::bind("[::1]:0").await {
+        Ok(listener) => listener,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Unsupported
+            ) =>
+        {
+            eprintln!("No IPv6 loopback on this host: {error}");
+            return;
+        }
+        Err(error) => panic!("Could not listen on IPv6 loopback: {error}"),
+    };
+    let port = listener.local_addr().unwrap().port();
+    let handler = tokio::spawn(async move {
+        let (mut socket, peer) = listener.accept().await.unwrap();
+        assert!(peer.is_ipv6() && peer.ip().is_loopback());
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await.unwrap());
+        }
+        socket
+            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        String::from_utf8(request).unwrap()
+    });
+
+    let target = parsed_tunnel_target(&[
+        "hooklistener",
+        "tunnel",
+        "--host",
+        "::1",
+        "--port",
+        &port.to_string(),
+    ]);
+    let policy = target.policy().await.unwrap();
+    let client = policy
+        .http_client_with_timeout(std::time::Duration::from_secs(3))
+        .unwrap();
+    let url = policy
+        .request_url("/events", Some("id=one&id=two"))
+        .unwrap();
+    let response = client.get(url).send().await.unwrap();
+    assert_eq!(response.status(), 204);
+    let request = handler.await.unwrap();
+    assert!(request.starts_with("GET /events?id=one&id=two HTTP/1.1\r\n"));
+    assert!(
+        request
+            .to_ascii_lowercase()
+            .contains(&format!("\r\nhost: [::1]:{port}\r\n"))
+    );
+}
+
+#[tokio::test]
+async fn tunnel_check_connects_to_pinned_port_without_sending_http() {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = parsed_tunnel_target(&[
+        "hooklistener",
+        "tunnel",
+        "prepare",
+        "--target",
+        &format!("http://{}", listener.local_addr().unwrap()),
+        "--check",
+    ]);
+    target.policy().await.unwrap();
+    let (mut stream, _) = listener.accept().await.unwrap();
+    assert_eq!(stream.read(&mut [0u8; 1]).await.unwrap(), 0);
+    drop(listener);
+    assert!(target.policy().await.is_err());
 }

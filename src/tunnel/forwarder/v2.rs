@@ -1,6 +1,7 @@
 //! Protocol v2 request handling for the tunnel forwarder.
 
 use anyhow::{Context, Result, anyhow};
+use sha2::{Digest, Sha256};
 use std::sync::{
     Arc,
     atomic::{AtomicU8, Ordering},
@@ -567,6 +568,8 @@ impl TunnelForwarder {
                     .await;
             }
         };
+        let replay_input =
+            self.replay_input(&request_id, &method, &path, &query_string, &headers, &body);
         let mut req_builder = client.request(request_method, target);
 
         // reqwest sets request framing headers from the body actually sent.
@@ -719,6 +722,13 @@ impl TunnelForwarder {
                 }
 
                 drop(response);
+                let response_body_size = response_bytes.len() as u64;
+                let replay_input = replay_input.map(|input| {
+                    input.complete(
+                        format!("{:x}", Sha256::digest(&response_bytes)),
+                        tunnel_limits.max_response_body_bytes,
+                    )
+                });
                 let response_body_preview = body_preview(&response_bytes, &response_headers);
                 drop(response_headers);
                 let presentation_response_headers =
@@ -766,6 +776,8 @@ impl TunnelForwarder {
 
                 phase.store(DELIVERY_TERMINAL, Ordering::Release);
                 self.emit_presentation(TunnelEvent::RequestForwarded {
+                    response_body_size,
+                    replay_input,
                     request_id,
                     status,
                     duration_ms,

@@ -1,10 +1,10 @@
 ---
-source: src/main.rs
+source: src/tests.rs
 expression: "render_help_snapshot(&[\"tunnel\"])"
 ---
-Expose a local HTTP server on a public Hooklistener URL
+Expose a local HTTP server after login. For a guest URL use anon tunnel
 
-Usage: hooklistener tunnel [OPTIONS] [COMMAND]
+Usage: hooklistener tunnel [OPTIONS] [PORT] [COMMAND]
 
 Commands:
   prepare  Validate authentication, schema compatibility, and the activation plan without connecting
@@ -18,12 +18,19 @@ Commands:
   detach   Detach the current owner and keep the route for recovery
   help     Print this message or the help of the given subcommand(s)
 
+Arguments:
+  [PORT]  Shorthand for --port
+
 Options:
   -p, --port <PORT>         Local port to forward requests to [default: 3000]
+      --target <URL>        Local HTTP(S) URL with an optional base path, instead of host and port
+      --check               Test a TCP connection to the pinned local target before proceeding
       --host <HOST>         Local host to forward to [default: localhost]
+      --allow-non-loopback  Allow a host that resolves outside loopback
+      --capture-replay      Keep exact inputs up to 64 KiB in interactive memory for manual replay
   -o, --org <ORG_ID>        Organization ID (overrides the configured default)
   -s, --slug <SLUG>         Static tunnel slug to attach (from `static-tunnel create`)
-      --allow-non-loopback  Allow a host that resolves outside loopback
+      --ephemeral           Request a temporary URL even when an assigned URL is available
       --no-replay-buffered  Do not replay requests buffered while the tunnel was offline
   -h, --help                Print help
 
@@ -37,6 +44,13 @@ Global options:
       --log-dir <DIR>      Directory for log files
       --log-stdout         Also write logs to stdout
 
-TARGET FLAGS:
-  Flags given before a subcommand set defaults; the same flag on the subcommand overrides them.
-  hooklistener tunnel --port 3000          same as: hooklistener tunnel start --port 3000
+EXAMPLES
+  hooklistener tunnel 3000
+  hooklistener tunnel 3000 --ephemeral
+  hooklistener tunnel prepare --target https://localhost:8443/webhooks --check
+  hooklistener tunnel 3000 --capture-replay
+  hooklistener anon tunnel 3000
+
+Eligible organizations reuse an assigned URL by default. Check the connected URL.
+Subcommand flags override earlier defaults. Use --target or a host and port.
+Manual replay can repeat side effects. Original signatures may expire.

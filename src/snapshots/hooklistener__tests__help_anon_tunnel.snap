@@ -1,17 +1,25 @@
 ---
-source: src/main.rs
+source: src/tests.rs
 expression: "render_help_snapshot(&[\"anon\", \"tunnel\"])"
 ---
 Expose a local HTTP server without signing in
 
-Usage: hooklistener anon tunnel [OPTIONS]
+Usage: hooklistener anon tunnel [OPTIONS] [PORT]
+
+Arguments:
+  [PORT]  Shorthand for --port
 
 Options:
   -p, --port <PORT>         Local port to forward requests to [default: 3000]
+      --target <URL>        Local HTTP(S) URL with an optional base path, instead of host and port
+      --check               Test a TCP connection to the pinned local target before proceeding
       --host <HOST>         Local host to forward to [default: localhost]
-      --name <NAME>         Stable public route name
+      --allow-non-loopback  Allow a host that resolves outside loopback
+      --capture-replay      Keep exact inputs up to 64 KiB in interactive memory for manual replay
+      --save-claim          Save the claim locally and omit credentials from JSON (automatic in
+                            interactive mode)
+      --name <NAME>         Requested name, reserved only until expiry or claim
       --ttl <DURATION>      Route lifetime, such as 300, 10m, or 30m [default: 15m]
-      --allow-non-loopback  Allow forwarding to a host that resolves outside loopback
   -h, --help                Print help
 
 Global options:

@@ -606,7 +606,8 @@ fn test_trusted_forwarded_headers_come_only_from_a_plain_public_origin() {
 #[tokio::test]
 async fn test_tunnel_v2_forwarding_replaces_client_supplied_proxy_headers() {
     let (address, local_server) = spawn_local_header_capture().await;
-    let (forwarder, _event_rx) = forwarder_for_local_address(address).await;
+    let (mut forwarder, mut events) = forwarder_for_local_address(address).await;
+    forwarder.capture_replay = true;
     forwarder.record_public_host(&serde_json::json!({ "subdomain": TEST_PUBLIC_HOST }));
     let (writer, _control_rx, _response_rx) = test_priority_writer();
     let limits = TunnelLimits {
@@ -644,12 +645,16 @@ async fn test_tunnel_v2_forwarding_replaces_client_supplied_proxy_headers() {
 
     let head = local_server.await.unwrap();
     assert_local_request_has_no_spoofed_proxy_headers(&head, Some(TEST_PUBLIC_HOST));
+    let TunnelEvent::RequestForwarded { replay_input, .. } = events.try_recv().unwrap() else {
+        panic!("expected completed delivery")
+    };
+    assert_eq!(replay_input.unwrap().body_size(), 11);
 }
 
 #[tokio::test]
 async fn test_tunnel_forwarding_without_public_host_sets_no_proxy_headers() {
     let (address, local_server) = spawn_local_header_capture().await;
-    let (forwarder, _event_rx) = forwarder_for_local_address(address).await;
+    let (forwarder, mut events) = forwarder_for_local_address(address).await;
     // A join response without a usable public host leaves the pair unset.
     forwarder.record_public_host(&serde_json::json!({ "subdomain": "" }));
     let (writer, _control_rx, _response_rx) = test_priority_writer();
@@ -678,12 +683,17 @@ async fn test_tunnel_forwarding_without_public_host_sets_no_proxy_headers() {
 
     let head = local_server.await.unwrap();
     assert_local_request_has_no_spoofed_proxy_headers(&head, None);
+    let TunnelEvent::RequestForwarded { replay_input, .. } = events.try_recv().unwrap() else {
+        panic!("expected completed delivery")
+    };
+    assert!(replay_input.is_none());
 }
 
 #[tokio::test]
 async fn protocol_v3_forwarding_replaces_client_supplied_proxy_headers() {
     let (address, local_server) = spawn_local_header_capture().await;
-    let (forwarder, _event_rx) = forwarder_for_local_address(address).await;
+    let (mut forwarder, mut events) = forwarder_for_local_address(address).await;
+    forwarder.capture_replay = true;
     forwarder.record_public_host(&serde_json::json!({ "subdomain": TEST_PUBLIC_HOST }));
     let (writer, _control_rx, _response_rx) = test_priority_writer();
     let limits = test_streaming_limits();
@@ -740,6 +750,10 @@ async fn protocol_v3_forwarding_replaces_client_supplied_proxy_headers() {
 
     let head = local_server.await.unwrap();
     assert_local_request_has_no_spoofed_proxy_headers(&head, Some(TEST_PUBLIC_HOST));
+    let TunnelEvent::RequestForwarded { replay_input, .. } = events.try_recv().unwrap() else {
+        panic!("expected completed delivery")
+    };
+    assert_eq!(replay_input.unwrap().body_size(), 0);
 }
 
 const LISTEN_TEST_REQUEST_ID: &str = "listen-request";
@@ -1774,7 +1788,7 @@ async fn test_saturated_presentation_emits_stream_gap_after_recovery() {
         3000,
         target,
         None,
-        None,
+        UrlChoice::Ephemeral,
         event_tx,
         false,
     );
@@ -1809,7 +1823,7 @@ async fn test_closed_presentation_consumer_does_not_block_delivery_path() {
         3000,
         target,
         None,
-        None,
+        UrlChoice::Ephemeral,
         event_tx,
         false,
     );
@@ -1844,7 +1858,7 @@ async fn test_resume_token_uses_configured_api_base_url() {
         3000,
         target,
         Some("org-123".to_string()),
-        None,
+        UrlChoice::Ephemeral,
         event_tx,
         false,
     );
@@ -2224,7 +2238,7 @@ async fn forwarder_for_local_target(
             address.port(),
             target,
             None,
-            None,
+            UrlChoice::Ephemeral,
             event_tx,
             false,
         ),
@@ -2865,6 +2879,7 @@ async fn test_query_secrets_reach_local_target_but_not_json_receipt() {
         TunnelEvent::RequestReceived { query_string, .. } if query_string == query
     ));
     let receipt = crate::receipts::tunnel_event_receipt(
+        &format!("http://127.0.0.1:{}", address.port()),
         &event,
         "127.0.0.1",
         address.port(),
@@ -3024,7 +3039,7 @@ async fn test_slow_local_handler_does_not_delay_fast_delivery() {
         local_address.port(),
         target,
         None,
-        None,
+        UrlChoice::Ephemeral,
         event_tx,
         false,
     );
@@ -3184,6 +3199,21 @@ fn test_build_forward_target_with_query_params() {
     assert!(target.contains("key=val"));
 }
 
+#[test]
+fn explicit_route_conflicts_stop_retrying_without_matching_arbitrary_error_text() {
+    for code in ["assigned_url_in_use", "tunnel_unavailable"] {
+        let error = tunnel_join_error(Some(code), "Try --ephemeral.").to_string();
+        assert!(is_fatal_error(&error));
+        assert!(error.contains(code));
+        assert!(error.contains("--ephemeral"));
+    }
+    for code in [None, Some("assignment_failed"), Some("lease_held")] {
+        assert!(!is_fatal_error(
+            &tunnel_join_error(code, "Please retry").to_string()
+        ));
+    }
+}
+
 // is_fatal_error tests
 #[test]
 fn test_is_fatal_error_auth() {
@@ -3320,4 +3350,57 @@ fn test_decode_request_body_limited_rejects_oversized_base64_before_decoding() {
     let error = decode_request_body_limited("base64", &encoded, 4).unwrap_err();
 
     assert!(error.to_string().contains("encoded body is too large"));
+}
+
+#[tokio::test]
+async fn protocol_v3_replay_requires_complete_verified_stream_and_explicit_capture() {
+    use sha2::{Digest, Sha256};
+    for (size, enabled, valid) in [
+        (0, true, true),
+        (12_000, false, true),
+        (64 * 1024, true, true),
+        (64 * 1024 + 1, true, true),
+        (100, true, false),
+    ] {
+        let limits = test_streaming_limits();
+        let id = Uuid::new_v4();
+        let data = vec![0xab; size];
+        let budget = tunnel_v3::ConnectionBudget::new(
+            limits.connection_window_bytes,
+            limits.connection_window_items,
+        )
+        .unwrap();
+        let (mut stream, source) =
+            tunnel_v3::RequestStreamReceiver::new(id, Some(size as u64), limits, budget).unwrap();
+        let (tx, mut rx) = mpsc::channel(2);
+        let bridge = spawn_v3_request_body_bridge(enabled, source, tx);
+        bridge.response_started.send(true).unwrap();
+        for (seq, chunk) in data.chunks(limits.max_chunk_bytes).enumerate() {
+            let frame = tunnel_v3::encode_chunk(
+                id,
+                seq as u32,
+                (seq * limits.max_chunk_bytes) as u64,
+                chunk,
+                limits.max_chunk_bytes,
+            )
+            .unwrap();
+            stream.accept_frame(&frame).unwrap();
+            rx.recv().await.unwrap();
+        }
+        let digest = if valid {
+            format!("{:x}", Sha256::digest(&data))
+        } else {
+            "0".repeat(64)
+        };
+        assert_eq!(stream.finish(size as u64, &digest).is_ok(), valid);
+        let captured = bridge.pump.await.unwrap();
+        if valid {
+            assert_eq!(
+                captured.unwrap(),
+                (enabled && size <= 64 * 1024).then_some(data)
+            );
+        } else {
+            assert!(captured.is_err());
+        }
+    }
 }

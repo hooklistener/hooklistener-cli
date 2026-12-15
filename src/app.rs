@@ -2,14 +2,16 @@ use crate::api::ApiClient;
 use crate::config::Config;
 use crate::models::{ForwardResponse, WebhookRequest};
 use crate::syntax::JsonHighlighter;
+use crate::tunnel::TunnelReplayRequest;
 use crate::tunnel::is_untrusted_proxy_header;
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::text::Span;
 use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -18,10 +20,6 @@ pub const MAX_LISTENING_REQUESTS: usize = 500;
 pub const MAX_TUNNEL_REQUESTS: usize = 500;
 pub const MAX_BODY_SIZE: usize = 256 * 1024;
 pub const TRUNCATED_BODY_MARKER: &str = "\n...(truncated)";
-
-fn is_truncated_body(body: Option<&str>) -> bool {
-    body.is_some_and(|body| body.ends_with(TRUNCATED_BODY_MARKER))
-}
 
 fn format_path_with_query(path: &str, query_string: &str) -> String {
     let path = if path.starts_with('/') {
@@ -137,6 +135,10 @@ impl TunnelStats {
 
 #[derive(Debug, Clone)]
 pub struct TunnelRequest {
+    pub body_size: Option<u64>,
+    pub response_body_size: Option<u64>,
+    pub replay_input: Option<Arc<TunnelReplayRequest>>,
+    pub last_replay: Option<crate::tunnel::TunnelReplayOutcome>,
     pub request_id: String,
     pub method: String,
     pub path: String,
@@ -159,82 +161,6 @@ pub struct TunnelResponseData {
     pub body: Option<String>,
     pub duration_ms: Option<u64>,
     pub error: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct TunnelReplayRequest {
-    pub request_id: String,
-    pub method: String,
-    pub path: String,
-    pub query_string: String,
-    pub headers: HashMap<String, String>,
-    pub body: Option<String>,
-    pub local_host: String,
-    pub local_port: u16,
-}
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub struct TunnelReplayOutcome {
-    pub status: u16,
-    pub duration_ms: u64,
-}
-
-impl TunnelReplayRequest {
-    pub fn target_url(&self) -> String {
-        format!(
-            "http://{}:{}{}",
-            self.local_host,
-            self.local_port,
-            format_path_with_query(&self.path, &self.query_string)
-        )
-    }
-
-    pub async fn send(&self) -> Result<TunnelReplayOutcome> {
-        if is_truncated_body(self.body.as_deref()) {
-            return Err(anyhow!("request body was truncated and cannot be replayed"));
-        }
-
-        let method = reqwest::Method::from_bytes(self.method.as_bytes())
-            .map_err(|_| anyhow!("unsupported method: {}", self.method))?;
-        let target = self.target_url();
-        // Never follow redirects or route through a proxy: the replay carries
-        // the captured webhook's headers and body, and a 307/308 from the local
-        // target would otherwise re-send them to whatever origin it names.
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .build()?;
-        let mut request = client.request(method, target);
-
-        for (key, value) in &self.headers {
-            let key_lower = key.to_lowercase();
-            // Like tunnel forwarding, never replay sender-supplied proxy headers.
-            if matches!(key_lower.as_str(), "host" | "content-length")
-                || is_untrusted_proxy_header(key)
-            {
-                continue;
-            }
-            if let Ok(header_name) = reqwest::header::HeaderName::from_bytes(key.as_bytes())
-                && let Ok(header_value) = reqwest::header::HeaderValue::from_str(value)
-            {
-                request = request.header(header_name, header_value);
-            }
-        }
-
-        if let Some(body) = &self.body
-            && !body.is_empty()
-        {
-            request = request.body(body.clone());
-        }
-
-        let started_at = std::time::Instant::now();
-        let response = request.send().await?;
-        Ok(TunnelReplayOutcome {
-            status: response.status().as_u16(),
-            duration_ms: started_at.elapsed().as_millis() as u64,
-        })
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -492,14 +418,19 @@ pub struct App {
     pub selected_tunnel_response: Option<TunnelResponseData>,
     pub response_headers_scroll_offset: usize,
     pub response_scroll_offset: usize,
-    pub tunnel_local_host: String,
-    pub tunnel_local_port: u16,
+    pub guest_route_id: Option<uuid::Uuid>,
+    pub guest_named: bool,
+    pub static_route_settings: Option<crate::tunnel::SessionSettings>,
+    pub guest_expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub tunnel_target_url: String,
     pub tunnel_org_id: Option<String>,
     pub tunnel_error: Option<String>,
     pub tunnel_requested_slug: Option<String>,
     pub tunnel_is_static: bool,
     pub tunnel_reconnect_requested: bool,
-    pub tunnel_replay_requested: Option<TunnelReplayRequest>,
+    pub tunnel_capture_replay: bool,
+    pub tunnel_replay_in_progress: bool,
+    pub tunnel_replay_requested: Option<Arc<TunnelReplayRequest>>,
     pub tunnel_actions_open: bool,
     pub tunnel_pinned_only: bool,
 
@@ -566,13 +497,18 @@ impl App {
             selected_tunnel_response: None,
             response_headers_scroll_offset: 0,
             response_scroll_offset: 0,
-            tunnel_local_host: String::from("localhost"),
-            tunnel_local_port: 3000,
+            guest_route_id: None,
+            guest_named: false,
+            static_route_settings: None,
+            guest_expires_at: None,
+            tunnel_target_url: "http://localhost:3000".into(),
             tunnel_org_id: None,
             tunnel_error: None,
             tunnel_requested_slug: None,
             tunnel_is_static: false,
             tunnel_reconnect_requested: false,
+            tunnel_capture_replay: false,
+            tunnel_replay_in_progress: false,
             tunnel_replay_requested: None,
             tunnel_actions_open: false,
             tunnel_pinned_only: false,
@@ -915,6 +851,32 @@ impl App {
                         };
                         self.detail_return_state = None;
                     }
+                    KeyCode::Char('f' | 'e')
+                        if self.detail_return_state == Some(DetailReturnTarget::Tunneling) =>
+                    {
+                        self.set_status_feedback(
+                            FeedbackKind::Warning,
+                            "Tunnel details are previews. Use R for exact local replay.",
+                        );
+                    }
+                    KeyCode::Char('r' | 'R')
+                        if self.detail_return_state == Some(DetailReturnTarget::Tunneling) =>
+                    {
+                        let replay = self.replay_for_request(self.detail_tunnel_request());
+                        if let Ok(input) = replay {
+                            self.tunnel_replay_requested = Some(input);
+                            self.state = AppState::Tunneling;
+                            self.detail_return_state = None;
+                            self.selected_tunnel_response = None;
+                            self.clear_detail_search();
+                            self.set_tunnel_feedback(
+                                FeedbackKind::Info,
+                                "Replaying selected request...",
+                            );
+                        } else if let Err(message) = replay {
+                            self.set_status_feedback(FeedbackKind::Warning, message);
+                        }
+                    }
                     KeyCode::Char('f') => {
                         self.forward_url_input.clear();
                         self.status_message = None;
@@ -1167,6 +1129,19 @@ impl App {
                 }
             }
             AppState::Tunneling => match key.code {
+                KeyCode::Char('g' | 'G')
+                    if self.guest_route_id.is_some() && !self.search_active =>
+                {
+                    if let Some(command) = self.guest_claim_command() {
+                        self.copy_tunnel_text_to_clipboard(
+                            &command,
+                            "Claim command copied. Sign in, then run it before expiry.",
+                        );
+                    } else {
+                        self.set_tunnel_feedback(FeedbackKind::Warning, "Guest route expired");
+                    }
+                    self.tunnel_actions_open = false;
+                }
                 _ if self.tunnel_actions_open => {
                     match key.code {
                         KeyCode::Esc | KeyCode::Char('a') | KeyCode::Char('A') => {}
@@ -1785,34 +1760,43 @@ impl App {
         ))
     }
 
-    fn selected_tunnel_replay_request(&self) -> Option<TunnelReplayRequest> {
-        let request = self.selected_tunnel_request()?;
+    pub fn detail_tunnel_request(&self) -> Option<&TunnelRequest> {
+        let selected = self.selected_request.as_ref()?;
+        self.tunnel_requests
+            .iter()
+            .find(|r| r.request_id == selected.id)
+    }
 
-        Some(TunnelReplayRequest {
-            request_id: request.request_id.clone(),
-            method: request.method.clone(),
-            path: request.path.clone(),
-            query_string: request.query_string.clone(),
-            headers: request.headers.clone(),
-            body: request.body.clone(),
-            local_host: self.tunnel_local_host.clone(),
-            local_port: self.tunnel_local_port,
+    fn replay_for_request(
+        &self,
+        request: Option<&TunnelRequest>,
+    ) -> std::result::Result<Arc<TunnelReplayRequest>, &'static str> {
+        let request = request.ok_or("No request selected to replay")?;
+        if self.tunnel_replay_in_progress {
+            return Err("Manual replay already in progress");
+        }
+        if let Some(input) = &request.replay_input {
+            return Ok(input.clone());
+        }
+        Err(if request.completed_at.is_none() {
+            "Wait for this request to finish before replaying"
+        } else if request.error.is_some() {
+            "Delivery failed or was interrupted. Check whether your handler ran before retrying."
+        } else if self.tunnel_capture_replay {
+            "No complete input saved. Replay needs a complete request within the body and header limits."
+        } else {
+            "Replay unavailable. Use --capture-replay for complete requests up to 64 KiB."
         })
     }
 
     fn request_selected_tunnel_replay(&mut self) {
-        let Some(replay_request) = self.selected_tunnel_replay_request() else {
-            self.set_tunnel_feedback(FeedbackKind::Warning, "No request selected to replay");
-            return;
-        };
-
-        if is_truncated_body(replay_request.body.as_deref()) {
-            self.set_tunnel_feedback(FeedbackKind::Warning, "Replay unavailable: body truncated");
-            return;
+        match self.replay_for_request(self.selected_tunnel_request()) {
+            Ok(input) => {
+                self.tunnel_replay_requested = Some(input);
+                self.set_tunnel_feedback(FeedbackKind::Info, "Replaying selected request...");
+            }
+            Err(message) => self.set_tunnel_feedback(FeedbackKind::Warning, message),
         }
-
-        self.tunnel_replay_requested = Some(replay_request);
-        self.set_tunnel_feedback(FeedbackKind::Info, "Replaying selected request...");
     }
 
     fn request_tunnel_reconnect(&mut self) {
@@ -1821,6 +1805,17 @@ impl App {
         self.tunnel_connected_at = None;
         self.tunnel_error = Some("Manual reconnect requested...".to_string());
         self.set_tunnel_feedback(FeedbackKind::Info, "Restarting tunnel connection...");
+    }
+
+    pub fn guest_claim_command(&self) -> Option<String> {
+        if self
+            .guest_expires_at
+            .is_some_and(|expiry| expiry <= chrono::Utc::now())
+        {
+            return None;
+        }
+        let route = self.guest_route_id?;
+        Some(format!("hooklistener anon claim {route}"))
     }
 
     fn copy_tunnel_base_url(&mut self) {
@@ -1999,18 +1994,14 @@ impl App {
             timestamp: 0,
             remote_addr: "Tunnel".to_string(),
             headers: tunnel_req.headers,
-            content_length: tunnel_req
-                .body
-                .as_ref()
-                .map(|b| b.len() as i64)
-                .unwrap_or(0),
+            content_length: tunnel_req.body_size.unwrap_or_default() as i64,
             method: tunnel_req.method,
             url: public_path,
             path: Some(tunnel_req.path),
             query_params: parse_query_string(&tunnel_req.query_string),
             created_at: chrono::Utc::now().to_rfc3339(),
-            body_preview: tunnel_req.body.clone(),
-            body: tunnel_req.body,
+            body_preview: tunnel_req.body,
+            body: None,
         };
         self.selected_request = Some(webhook_req);
 
@@ -2054,7 +2045,7 @@ impl App {
         std::mem::take(&mut self.tunnel_reconnect_requested)
     }
 
-    pub fn take_tunnel_replay_request(&mut self) -> Option<TunnelReplayRequest> {
+    pub fn take_tunnel_replay_request(&mut self) -> Option<Arc<TunnelReplayRequest>> {
         self.tunnel_replay_requested.take()
     }
 }
@@ -2110,6 +2101,10 @@ mod tests {
         status: Option<u16>,
     ) -> TunnelRequest {
         TunnelRequest {
+            body_size: None,
+            response_body_size: None,
+            replay_input: None,
+            last_replay: None,
             request_id: id.to_string(),
             method: method.to_string(),
             path: path.to_string(),
@@ -2783,32 +2778,83 @@ mod tests {
         assert_eq!(app.selected_tunnel_request_url(), None);
     }
 
-    #[test]
-    fn test_r_from_tunneling_requests_selected_replay() {
+    #[tokio::test]
+    async fn test_r_from_tunneling_requests_selected_replay() {
         let mut app = make_app_with_state(AppState::Tunneling);
-        app.tunnel_local_host = "127.0.0.1".to_string();
-        app.tunnel_local_port = 4567;
         let mut request = make_tunnel_request("req-1", "POST", "/webhook", Some(200));
-        request.query_string = "debug=true".to_string();
-        request
-            .headers
-            .insert("content-type".to_string(), "application/json".to_string());
-        request.body = Some("{\"ok\":true}".to_string());
+        let target =
+            crate::target_policy::TargetPolicy::resolve("http://127.0.0.1:4567", false, false)
+                .await
+                .unwrap();
+        request.body = Some("[binary body]".into());
+        let exact = crate::tunnel::ReplayInput::capture(
+            &target,
+            None,
+            "req-1",
+            "POST",
+            "/webhook",
+            "",
+            &[],
+            &[0, 255, 1],
+        )
+        .unwrap()
+        .complete("0".repeat(64), 1024);
+        request.replay_input = Some(exact.clone());
         app.tunnel_requests.push_back(request);
-
         app.handle_key_event(key_event(KeyCode::Char('r'))).unwrap();
+        assert!(Arc::ptr_eq(
+            &app.take_tunnel_replay_request().unwrap(),
+            &exact
+        ));
+    }
 
-        let replay = app
-            .take_tunnel_replay_request()
-            .expect("selected tunnel request should be queued for replay");
-        assert_eq!(replay.request_id, "req-1");
-        assert_eq!(replay.method, "POST");
+    #[test]
+    fn unavailable_streamed_body_is_never_replayed_or_exported_as_empty() {
+        let mut app = make_app_with_state(AppState::Tunneling);
+        let mut request = make_tunnel_request("req-1", "POST", "/hook", Some(500));
+        request.body_size = Some(11);
+        request.headers.insert("content-length".into(), "11".into());
+        app.tunnel_requests.push_back(request);
+        for menu in [false, true] {
+            app.tunnel_actions_open = menu;
+            app.handle_key_event(key_event(KeyCode::Char('r'))).unwrap();
+            assert!(app.take_tunnel_replay_request().is_none());
+        }
+        app.handle_key_event(key_event(KeyCode::Char('d'))).unwrap();
+        assert_eq!(app.selected_request.as_ref().unwrap().content_length, 11);
+        for key in ['f', 'e', 'r', 'R'] {
+            app.handle_key_event(key_event(KeyCode::Char(key))).unwrap();
+            assert!(matches!(app.state, AppState::ShowRequestDetail));
+            assert!(app.take_tunnel_replay_request().is_none());
+        }
+    }
+
+    #[test]
+    fn guest_claim_shortcut_preserves_navigation_and_search() {
+        let mut app = make_app_with_state(AppState::Tunneling);
+        app.guest_route_id = Some(uuid::Uuid::new_v4());
+        app.tunnel_selected_index = 1;
+        app.handle_key_event(key_event(KeyCode::Char('k'))).unwrap();
+        assert_eq!(app.tunnel_selected_index, 0);
+        for key in "/kgG".chars() {
+            app.handle_key_event(key_event(KeyCode::Char(key))).unwrap();
+        }
+        assert_eq!(app.search_query, "kgG");
+        assert!(app.tunnel_status_message.is_none());
+    }
+
+    #[test]
+    fn guest_command_has_no_token_and_disappears_at_expiry() {
+        let mut app = make_app_with_state(AppState::Tunneling);
+        let route = uuid::Uuid::new_v4();
+        app.guest_route_id = Some(route);
+        app.guest_expires_at = Some(chrono::Utc::now() + chrono::Duration::minutes(1));
         assert_eq!(
-            replay.target_url(),
-            "http://127.0.0.1:4567/webhook?debug=true"
+            app.guest_claim_command(),
+            Some(format!("hooklistener anon claim {route}"))
         );
-        assert_eq!(replay.body.as_deref(), Some("{\"ok\":true}"));
-        assert!(!app.take_tunnel_reconnect_request());
+        app.guest_expires_at = Some(chrono::Utc::now());
+        assert_eq!(app.guest_claim_command(), None);
     }
 
     #[test]
@@ -2840,7 +2886,7 @@ mod tests {
             app.tunnel_status_message
                 .as_ref()
                 .map(|feedback| feedback.message.as_str()),
-            Some("Replay unavailable: body truncated")
+            Some("Replay unavailable. Use --capture-replay for complete requests up to 64 KiB.")
         );
     }
 
@@ -2876,7 +2922,7 @@ mod tests {
     }
 
     #[test]
-    fn test_action_menu_r_requests_replay_and_closes() {
+    fn test_action_menu_r_rejects_missing_input_and_closes() {
         let mut app = make_app_with_state(AppState::Tunneling);
         app.tunnel_actions_open = true;
         app.tunnel_requests
@@ -2885,11 +2931,7 @@ mod tests {
         app.handle_key_event(key_event(KeyCode::Char('r'))).unwrap();
 
         assert!(!app.tunnel_actions_open);
-        assert_eq!(
-            app.take_tunnel_replay_request()
-                .map(|request| request.request_id),
-            Some("req-1".to_string())
-        );
+        assert!(app.take_tunnel_replay_request().is_none());
     }
 
     #[test]
@@ -2932,118 +2974,13 @@ mod tests {
     }
 
     #[test]
-    fn test_tunnel_replay_request_target_url_normalizes_path() {
-        let replay = TunnelReplayRequest {
-            request_id: "req-1".to_string(),
-            method: "GET".to_string(),
-            path: "health".to_string(),
-            query_string: "check=true".to_string(),
-            headers: HashMap::new(),
-            body: None,
-            local_host: "localhost".to_string(),
-            local_port: 3000,
-        };
-
-        assert_eq!(
-            replay.target_url(),
-            "http://localhost:3000/health?check=true"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_tunnel_replay_send_does_not_follow_redirects() {
-        let mut server = mockito::Server::new_async().await;
-        let redirect = server
-            .mock("POST", "/webhook")
-            .with_status(307)
-            .with_header("location", "/unexpected")
-            .create_async()
-            .await;
-        let unexpected = server
-            .mock("POST", "/unexpected")
-            .expect(0)
-            .with_status(200)
-            .create_async()
-            .await;
-        let (local_host, local_port) = server
-            .host_with_port()
-            .rsplit_once(':')
-            .map(|(host, port)| (host.to_string(), port.parse::<u16>().unwrap()))
-            .unwrap();
-        let replay = TunnelReplayRequest {
-            request_id: "req-1".to_string(),
-            method: "POST".to_string(),
-            path: "/webhook".to_string(),
-            query_string: String::new(),
-            headers: HashMap::from([("X-Hub-Signature-256".to_string(), "sha256=abc".to_string())]),
-            body: Some(r#"{"event":"ping"}"#.to_string()),
-            local_host,
-            local_port,
-        };
-
-        let outcome = replay.send().await.unwrap();
-
-        assert_eq!(outcome.status, 307);
-        redirect.assert_async().await;
-        unexpected.assert_async().await;
-    }
-
-    #[tokio::test]
-    async fn test_tunnel_replay_send_drops_untrusted_proxy_headers() {
-        let mut server = mockito::Server::new_async().await;
-        let mut mock = server
-            .mock("POST", "/webhook")
-            .match_header("x-hub-signature-256", "sha256=abc");
-        for header in [
-            "forwarded",
-            "x-forwarded-for",
-            "x-forwarded-host",
-            "x-forwarded-proto",
-            "x-real-ip",
-            "true-client-ip",
-            "via",
-        ] {
-            mock = mock.match_header(header, mockito::Matcher::Missing);
-        }
-        let mock = mock.with_status(204).create_async().await;
-        let (local_host, local_port) = server
-            .host_with_port()
-            .rsplit_once(':')
-            .map(|(host, port)| (host.to_string(), port.parse::<u16>().unwrap()))
-            .unwrap();
-        let replay = TunnelReplayRequest {
-            request_id: "req-1".to_string(),
-            method: "POST".to_string(),
-            path: "/webhook".to_string(),
-            query_string: String::new(),
-            headers: HashMap::from(
-                [
-                    ("X-Hub-Signature-256", "sha256=abc"),
-                    ("Forwarded", "for=203.0.113.9"),
-                    ("X-Forwarded-For", "203.0.113.9"),
-                    ("X-Forwarded-Host", "evil.example"),
-                    ("X-Forwarded-Proto", "https"),
-                    ("X-Real-IP", "203.0.113.9"),
-                    ("True-Client-IP", "203.0.113.9"),
-                    ("Via", "1.1 evil.example"),
-                ]
-                .map(|(name, value)| (name.to_string(), value.to_string())),
-            ),
-            body: Some(r#"{"event":"ping"}"#.to_string()),
-            local_host,
-            local_port,
-        };
-
-        let outcome = replay.send().await.unwrap();
-
-        assert_eq!(outcome.status, 204);
-        mock.assert_async().await;
-    }
-
-    #[test]
     fn test_d_from_tunneling_opens_detail() {
         let mut app = make_app_with_state(AppState::Tunneling);
         app.tunnel_requests.push_back(TunnelRequest {
+            body_size: None,
+            response_body_size: None,
+            replay_input: None,
+            last_replay: None,
             request_id: "req-1".to_string(),
             method: "POST".to_string(),
             path: "/webhook".to_string(),
@@ -3076,6 +3013,10 @@ mod tests {
     fn test_d_from_tunneling_decodes_query_params() {
         let mut app = make_app_with_state(AppState::Tunneling);
         app.tunnel_requests.push_back(TunnelRequest {
+            body_size: None,
+            response_body_size: None,
+            replay_input: None,
+            last_replay: None,
             request_id: "req-2".to_string(),
             method: "GET".to_string(),
             path: "/search".to_string(),

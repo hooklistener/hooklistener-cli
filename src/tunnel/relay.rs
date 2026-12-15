@@ -117,6 +117,7 @@ impl LocalDelivery {
     pub(crate) fn received_event(&self) -> TunnelEvent {
         let headers = bounded_presentation_headers(self.headers.iter().cloned());
         TunnelEvent::RequestReceived {
+            body_size: Some(self.body.len() as u64),
             request_id: self.request_id.clone(),
             method: self.method.clone(),
             path: bounded_presentation_text(&self.path),

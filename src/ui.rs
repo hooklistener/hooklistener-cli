@@ -594,12 +594,10 @@ fn format_request_duration(
         .unwrap_or_else(|| "--".to_string())
 }
 
-fn format_body_size(body: Option<&str>) -> String {
-    let Some(body) = body else {
+fn format_body_size(size: Option<u64>) -> String {
+    let Some(bytes) = size else {
         return "--".to_string();
     };
-
-    let bytes = body.len();
     if bytes < 1024 {
         format!("{}b", bytes)
     } else if bytes < 1024 * 1024 {
@@ -768,7 +766,7 @@ fn tunnel_request_table_row(request: &TunnelRequest) -> Row<'static> {
     let path_display = tunnel_request_path(request);
     let (status_display, status_color) = tunnel_status_display(request);
     let duration_display = format_request_duration(request.received_at, request.completed_at);
-    let size_display = format_body_size(request.body.as_deref());
+    let size_display = format_body_size(request.body_size);
     let source_display = tunnel_request_source(&request.headers);
 
     Row::new(vec![
@@ -802,7 +800,7 @@ fn format_header_count(count: usize) -> String {
 
 fn tunnel_metadata_summary(
     headers: Option<&std::collections::HashMap<String, String>>,
-    body: Option<&str>,
+    body: Option<u64>,
 ) -> String {
     let header_count = headers.map_or(0, std::collections::HashMap::len);
     let content_type = headers
@@ -829,10 +827,19 @@ fn tunnel_response_metadata_summary(request: &TunnelRequest) -> String {
         return "pending".to_string();
     }
 
-    tunnel_metadata_summary(
+    let summary = tunnel_metadata_summary(
         request.response_headers.as_ref(),
-        request.response_body.as_deref(),
-    )
+        request.response_body_size,
+    );
+    match request.last_replay {
+        Some(outcome) => format!(
+            "Replay {} in {}ms · {} | {summary}",
+            outcome.status,
+            outcome.duration_ms,
+            outcome.body_comparison()
+        ),
+        None => summary,
+    }
 }
 
 fn owned_line(line: Line<'_>) -> Line<'static> {
@@ -923,13 +930,12 @@ fn tunnel_expanded_request_section_row(request: &TunnelRequest) -> Row<'static> 
         Cell::from(""),
         tunnel_expanded_section_cell(
             "Request",
-            tunnel_metadata_summary(Some(&request.headers), request.body.as_deref()),
+            tunnel_metadata_summary(Some(&request.headers), request.body_size),
             colors::PRIMARY,
         ),
         Cell::from(""),
         Cell::from(""),
-        Cell::from(format_body_size(request.body.as_deref()))
-            .style(Style::default().fg(colors::TEXT)),
+        Cell::from(format_body_size(request.body_size)).style(Style::default().fg(colors::TEXT)),
         Cell::from(tunnel_request_source(&request.headers))
             .style(Style::default().fg(colors::TEXT)),
     ])
@@ -954,7 +960,7 @@ fn tunnel_expanded_response_section_row(request: &TunnelRequest) -> Row<'static>
             request.completed_at,
         ))
         .style(Style::default().fg(request_duration_color(request))),
-        Cell::from(format_body_size(request.response_body.as_deref()))
+        Cell::from(format_body_size(request.response_body_size))
             .style(Style::default().fg(colors::TEXT)),
         Cell::from(""),
     ])
@@ -1187,7 +1193,38 @@ fn draw_tunnel_no_pinned(frame: &mut Frame, area: Rect) {
 }
 
 fn draw_tunneling(frame: &mut Frame, app: &App, area: Rect) {
-    let header_height = if app.tunnel_status_message.is_some() {
+    let route_info = if app.guest_claim_command().is_some() {
+        let claim = if app.guest_named {
+            "Paid name"
+        } else {
+            "Free assignment if eligible"
+        };
+        Some(format!(
+            "G Copy claim command · {claim} · Discards guest history"
+        ))
+    } else {
+        app.static_route_settings.as_ref().map(|settings| {
+            if settings.assigned {
+                return "Persistent URL · Reject offline · Use --ephemeral for a temporary URL"
+                    .to_owned();
+            }
+            let mode = match settings.offline_behavior {
+                Some("buffer") => "Offline 202 after storage",
+                Some("reject") => "Reject offline",
+                _ => "Offline policy unknown",
+            };
+            let count = settings
+                .buffered_count
+                .map_or_else(|| "?".into(), |n| n.to_string());
+            let drain = if settings.replay_buffered {
+                "replay on connect"
+            } else {
+                "leave queued"
+            };
+            format!("{mode} · {count} queued at connect · {drain}")
+        })
+    };
+    let header_height = if app.tunnel_status_message.is_some() || route_info.is_some() {
         5
     } else {
         4
@@ -1221,7 +1258,10 @@ fn draw_tunneling(frame: &mut Frame, app: &App, area: Rect) {
         "Connecting...".to_string()
     };
 
-    let target_url = format!("{}:{}", app.tunnel_local_host, app.tunnel_local_port);
+    let target_url = app
+        .tunnel_target_url
+        .trim_start_matches("http://")
+        .to_owned();
 
     let is_reconnecting = app
         .tunnel_error
@@ -1274,10 +1314,23 @@ fn draw_tunneling(frame: &mut Frame, app: &App, area: Rect) {
         String::new()
     };
 
-    let mode_text = if app.tunnel_is_static {
-        "static"
+    let mode_text = if let Some(expiry) = app.guest_expires_at {
+        let remaining = (expiry - chrono::Utc::now()).num_seconds().max(0);
+        if remaining == 0 {
+            "guest expired".to_owned()
+        } else {
+            format!("guest {:02}:{:02} left", remaining / 60, remaining % 60)
+        }
+    } else if app
+        .static_route_settings
+        .as_ref()
+        .is_some_and(|s| s.assigned)
+    {
+        "assigned".to_owned()
+    } else if app.tunnel_is_static {
+        "static".to_owned()
     } else {
-        "ephemeral"
+        "ephemeral".to_owned()
     };
 
     let mut header_text = vec![
@@ -1337,6 +1390,11 @@ fn draw_tunneling(frame: &mut Frame, app: &App, area: Rect) {
             Style::default()
                 .fg(feedback_color(feedback.kind))
                 .add_modifier(Modifier::BOLD),
+        )));
+    } else if let Some(info) = route_info {
+        header_text.push(Line::from(Span::styled(
+            format!(" {info}"),
+            Style::default().fg(colors::MUTED),
         )));
     }
 
@@ -1695,7 +1753,13 @@ fn draw_info_tab(
             4,
             "Content Length",
             Line::from(Span::styled(
-                request.content_length.to_string(),
+                if app.detail_return_state == Some(crate::app::DetailReturnTarget::Tunneling) {
+                    app.detail_tunnel_request()
+                        .and_then(|r| r.body_size)
+                        .map_or_else(|| "Unknown".into(), |size| size.to_string())
+                } else {
+                    request.content_length.to_string()
+                },
                 Style::default().fg(colors::TEXT),
             )),
             value_width,
@@ -2118,7 +2182,16 @@ fn draw_body_tab(
     let body_text = request.body.as_ref().or(request.body_preview.as_ref());
 
     let Some(body_content) = body_text else {
-        render_empty_body(frame, " Body ", "(no body)", area);
+        let message = if app.detail_return_state == Some(crate::app::DetailReturnTarget::Tunneling)
+            && app
+                .detail_tunnel_request()
+                .is_none_or(|r| r.body_size != Some(0))
+        {
+            "No body saved. Use --capture-replay for new requests up to 64 KiB."
+        } else {
+            "(no body)"
+        };
+        render_empty_body(frame, " Body ", message, area);
         return;
     };
 
@@ -2757,9 +2830,8 @@ fn draw_tunnel_actions(frame: &mut Frame, app: &App, area: Rect) {
     let request_url_reason = no_request_reason.or(base_url_reason);
     let replay_reason = no_request_reason.or_else(|| {
         selected_request
-            .and_then(|request| request.body.as_deref())
-            .is_some_and(|body| body.ends_with(TRUNCATED_BODY_MARKER))
-            .then_some("body truncated")
+            .filter(|req| req.replay_input.is_none())
+            .map(|_| "exact input unavailable")
     });
 
     let menu_text = vec![
@@ -2904,17 +2976,29 @@ fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect) {
                     } else {
                         ""
                     };
+                let tunnel =
+                    app.detail_return_state == Some(crate::app::DetailReturnTarget::Tunneling);
+                let replayable = tunnel
+                    && app
+                        .detail_tunnel_request()
+                        .is_some_and(|r| r.replay_input.is_some());
+                let (actions, compact) = if replayable {
+                    ("R Replay locally".to_string(), "R Replay")
+                } else if tunnel {
+                    ("Replay unavailable".to_string(), "No replay")
+                } else {
+                    (format!("F Forward{replay} | E Export"), "F Forward")
+                };
                 if let Some((current, total)) = app.detail_search_progress() {
                     if total == 0 {
                         (
                             "No matches".to_string(),
                             format!(
-                                "/ Edit | Esc Clear | Tab Tabs | ↑↓ Scroll | F Forward{replay} | E Export | B Back | Q Quit"
+                                "/ Edit | Esc Clear | Tab Tabs | ↑↓ Scroll | {actions} | B Back | Q Quit"
                             ),
-                            Some(
-                                "/ Edit | Esc Clear | Tab | ↑↓ | F Forward | B Back | Q Quit"
-                                    .to_string(),
-                            ),
+                            Some(format!(
+                                "/ Edit | Esc Clear | Tab | ↑↓ | {compact} | B Back | Q Quit"
+                            )),
                         )
                     } else {
                         let kind = if app.detail_search_is_fuzzy() {
@@ -2925,20 +3009,18 @@ fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect) {
                         (
                             format!("Match {current} of {total}"),
                             format!(
-                                "{kind} | n/N Next/Prev | / Edit | Esc Clear | Tab Tabs | ↑↓ Scroll | F Forward{replay} | E Export | B Back | Q Quit"
+                                "{kind} | n/N Next/Prev | / Edit | Esc Clear | Tab Tabs | ↑↓ Scroll | {actions} | B Back | Q Quit"
                             ),
                             Some(format!(
-                                "{kind} | n/N | / Edit | Esc Clear | Tab | ↑↓ | F Forward | B Back | Q Quit"
+                                "{kind} | n/N | / Edit | Esc Clear | Tab | ↑↓ | {compact} | B Back | Q Quit"
                             )),
                         )
                     }
                 } else {
                     (
                         "Request".to_string(),
-                        format!(
-                            "Tab Tabs | ↑↓ Scroll | / Find | F Forward{replay} | E Export | B Back | Q Quit"
-                        ),
-                        Some("Tab | ↑↓ | / Find | F Forward | B Back | Q Quit".to_string()),
+                        format!("Tab Tabs | ↑↓ Scroll | / Find | {actions} | B Back | Q Quit"),
+                        Some(format!("Tab | ↑↓ | / Find | {compact} | B Back | Q Quit")),
                     )
                 }
             }
@@ -3135,6 +3217,10 @@ mod tests {
         let received_at = Instant::now();
 
         TunnelRequest {
+            body_size: None,
+            response_body_size: None,
+            replay_input: None,
+            last_replay: None,
             request_id: "abcdef123456".to_string(),
             method: "GET".to_string(),
             path: "/test".to_string(),
@@ -3222,8 +3308,7 @@ mod tests {
         app.tunnel_subdomain = Some("plant-07.hook.events".to_string());
         app.tunnel_connected = true;
         app.tunnel_connected_at = Some(Instant::now() - Duration::from_secs(125));
-        app.tunnel_local_host = "localhost".to_string();
-        app.tunnel_local_port = 8080;
+        app.tunnel_target_url = "http://localhost:8080".into();
         app.tunnel_is_static = true;
         app
     }
@@ -3254,6 +3339,8 @@ mod tests {
             )]));
             request.response_body = Some(format!(r#"{{"status":{},"accepted":true}}"#, status));
         }
+        request.body_size = request.body.as_ref().map(|body| body.len() as u64);
+        request.response_body_size = request.response_body.as_ref().map(|body| body.len() as u64);
         request
     }
 
@@ -3336,6 +3423,8 @@ mod tests {
             .insert("content-type".to_string(), "application/json".to_string());
         request.body = Some(r#"{"order_id":"ord_123","paid":true}"#.to_string());
         request.response_body = Some(r#"{"ok":true}"#.to_string());
+        request.body_size = Some(34);
+        request.response_body_size = Some(11);
         app.push_tunnel_request(request);
 
         let snapshot = render_app_to_text(&app, 120, 28);
@@ -3835,9 +3924,9 @@ mod tests {
     #[test]
     fn format_body_size_handles_empty_and_large_bodies() {
         assert_eq!(format_body_size(None), "--");
-        assert_eq!(format_body_size(Some("")), "0b");
-        assert_eq!(format_body_size(Some("abc")), "3b");
-        assert_eq!(format_body_size(Some(&"a".repeat(1536))), "1.5kb");
+        assert_eq!(format_body_size(Some(0)), "0b");
+        assert_eq!(format_body_size(Some(3)), "3b");
+        assert_eq!(format_body_size(Some(1536)), "1.5kb");
     }
 
     #[test]
@@ -3860,7 +3949,7 @@ mod tests {
         headers.insert("content-type".to_string(), "text/plain".to_string());
 
         assert_eq!(
-            tunnel_metadata_summary(Some(&headers), Some("hello")),
+            tunnel_metadata_summary(Some(&headers), Some(5)),
             "1 header | type text/plain | body 5b"
         );
     }
@@ -4067,6 +4156,10 @@ mod tests {
     #[test]
     fn tunnel_request_path_includes_query_string() {
         let request = TunnelRequest {
+            body_size: None,
+            response_body_size: None,
+            replay_input: None,
+            last_replay: None,
             request_id: "req-1".to_string(),
             method: "GET".to_string(),
             path: "/search".to_string(),

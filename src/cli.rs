@@ -22,7 +22,7 @@ use crate::output::ColorMode;
 #[command(about = "Inspect webhooks, replay failures, and expose localhost from your terminal")]
 #[command(version)]
 #[command(
-    after_help = "COMMAND GROUPS:\n  Capture and delivery: listen, tunnel, endpoint, inbox, static-tunnel, anon\n  Review and automation: cases, share, monitor\n  Account and settings: login, logout, org, config\n  Maintenance: diagnostics, clean-logs, completions, update\n\nCOMMON WORKFLOWS:\n  Sign in:\n    hooklistener login\n\n  Forward an existing debug endpoint:\n    hooklistener listen <endpoint-slug> --target http://localhost:3000\n\n  Expose a local HTTP server:\n    hooklistener tunnel --port 3000\n\n  Create and inspect hosted captures:\n    hooklistener endpoint create <name>\n    hooklistener endpoint list-requests <endpoint-id>\n\n  Read the code in an email your app sends:\n    hooklistener inbox create <name>\n    hooklistener inbox wait <inbox> --code"
+    after_help = "COMMAND GROUPS:\n  Capture and delivery: listen, tunnel, endpoint, inbox, static-tunnel, anon\n  Review and automation: cases, share, monitor\n  Account and settings: login, logout, org, config\n  Maintenance: diagnostics, clean-logs, completions, update\n\nCOMMON WORKFLOWS:\n  Sign in:\n    hooklistener login\n\n  Forward an existing debug endpoint:\n    hooklistener listen <endpoint-slug> --target http://localhost:3000\n\n  Try a public URL for 15 minutes without signing in\n    hooklistener anon tunnel 3000\n\n  Expose a local HTTP server after login\n    hooklistener tunnel 3000\n\n  Create and inspect hosted captures:\n    hooklistener endpoint create <name>\n    hooklistener endpoint list-requests <endpoint-id>\n\n  Read the code in an email your app sends:\n    hooklistener inbox create <name>\n    hooklistener inbox wait <inbox> --code"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -126,9 +126,9 @@ pub enum Commands {
         #[arg(long)]
         insecure_tls: bool,
     },
-    /// Expose a local HTTP server on a public Hooklistener URL
+    /// Expose a local HTTP server after login. For a guest URL use anon tunnel
     #[command(
-        after_help = "TARGET FLAGS:\n  Flags given before a subcommand set defaults; the same flag on the subcommand overrides them.\n  hooklistener tunnel --port 3000          same as: hooklistener tunnel start --port 3000"
+        after_help = "EXAMPLES\n  hooklistener tunnel 3000\n  hooklistener tunnel 3000 --ephemeral\n  hooklistener tunnel prepare --target https://localhost:8443/webhooks --check\n  hooklistener tunnel 3000 --capture-replay\n  hooklistener anon tunnel 3000\n\nEligible organizations reuse an assigned URL by default. Check the connected URL.\nSubcommand flags override earlier defaults. Use --target or a host and port.\nManual replay can repeat side effects. Original signatures may expire."
     )]
     Tunnel {
         #[command(subcommand)]

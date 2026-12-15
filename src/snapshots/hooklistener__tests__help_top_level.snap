@@ -1,5 +1,5 @@
 ---
-source: src/main.rs
+source: src/tests.rs
 expression: "render_help_snapshot(&[])"
 ---
 Inspect webhooks, replay failures, and expose localhost from your terminal
@@ -8,7 +8,7 @@ Usage: hooklistener [OPTIONS] [COMMAND]
 
 Commands:
   listen         Forward events from a debug endpoint to a local URL
-  tunnel         Expose a local HTTP server on a public Hooklistener URL
+  tunnel         Expose a local HTTP server after login. For a guest URL use anon tunnel
   endpoint       Manage debug endpoints and their captured requests
   inbox          Create email inboxes and wait for the codes and links in their emails
   static-tunnel  Reserve and manage static tunnel slugs
@@ -53,8 +53,11 @@ COMMON WORKFLOWS:
   Forward an existing debug endpoint:
     hooklistener listen <endpoint-slug> --target http://localhost:3000
 
-  Expose a local HTTP server:
-    hooklistener tunnel --port 3000
+  Try a public URL for 15 minutes without signing in
+    hooklistener anon tunnel 3000
+
+  Expose a local HTTP server after login
+    hooklistener tunnel 3000
 
   Create and inspect hosted captures:
     hooklistener endpoint create <name>

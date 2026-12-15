@@ -12,6 +12,10 @@ mod http;
 mod limits;
 mod preview;
 mod relay;
+mod replay;
+#[cfg(test)]
+pub(crate) use replay::ReplayInput;
+pub use replay::{TunnelReplayOutcome, TunnelReplayRequest};
 mod v3_relay;
 mod writer;
 
@@ -43,11 +47,67 @@ pub struct TunnelWebhookRequest {
     pub body: Option<String>,
 }
 
+#[derive(Debug, serde::Serialize)]
+pub struct SessionLimits {
+    pub max_request_body_bytes: usize,
+    pub max_response_body_bytes: usize,
+    pub max_active_local_forwards: Option<usize>,
+    pub request_timeout_ms: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UrlChoice {
+    Automatic,
+    Ephemeral,
+    Slug(String),
+}
+
+impl UrlChoice {
+    pub fn slug(&self) -> Option<&str> {
+        match self {
+            Self::Slug(slug) => Some(slug),
+            _ => None,
+        }
+    }
+
+    pub fn preference(&self) -> &'static str {
+        match self {
+            Self::Automatic => "automatic",
+            Self::Ephemeral => "ephemeral",
+            Self::Slug(_) => "reserved",
+        }
+    }
+
+    pub(crate) fn relay_route(&self, organization_id: Option<&str>) -> serde_json::Value {
+        let mut route =
+            serde_json::json!({"organization_id": organization_id, "slug": self.slug()});
+        // Existing services ignore optional request fields. The join reply,
+        // never the requested preference, tells us if the address persists.
+        if matches!(self, Self::Automatic) && organization_id.is_some() {
+            route["prefer_assigned"] = true.into();
+        }
+        route
+    }
+}
+
+#[derive(Debug)]
+pub struct SessionSettings {
+    pub assigned: bool,
+    pub limits: SessionLimits,
+    pub capture_mode: Option<String>,
+    pub offline_behavior: Option<&'static str>,
+    pub buffered_count: Option<u64>,
+    pub replay_buffered: bool,
+}
+
 #[derive(Debug)]
 pub enum TunnelEvent {
     Connecting,
     Connected,
     TunnelEstablished {
+        session_id: String,
+        protocol_version: u64,
+        settings: SessionSettings,
         subdomain: String,
         tunnel_id: String,
         is_static: bool,
@@ -55,6 +115,7 @@ pub enum TunnelEvent {
     ConnectionError(String),
     Disconnected,
     RequestReceived {
+        body_size: Option<u64>,
         request_id: String,
         method: String,
         path: String,
@@ -64,6 +125,8 @@ pub enum TunnelEvent {
         replay: bool,
     },
     RequestForwarded {
+        response_body_size: u64,
+        replay_input: Option<std::sync::Arc<TunnelReplayRequest>>,
         request_id: String,
         status: u16,
         duration_ms: u64,
@@ -79,8 +142,7 @@ pub enum TunnelEvent {
     },
     ReplayCompleted {
         request_id: String,
-        status: u16,
-        duration_ms: u64,
+        outcome: TunnelReplayOutcome,
     },
     ReplayFailed {
         request_id: String,

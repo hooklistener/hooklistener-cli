@@ -38,7 +38,10 @@ pub fn listen_session_resource_uri(endpoint_slug: &str) -> String {
 }
 
 pub fn tunnel_session_resource_uri(host: &str, port: u16) -> String {
-    format!("hooklistener://cli/tunnels/{host}:{port}")
+    format!(
+        "hooklistener://cli/tunnels/{}",
+        tunnel_authority(host, port)
+    )
 }
 
 pub fn forward_poll_path(forward_id: &str) -> String {
@@ -284,20 +287,19 @@ pub fn public_tunnel_url(subdomain: &str) -> String {
 }
 
 pub fn local_tunnel_target_url(host: &str, port: u16) -> String {
-    format!("http://{host}:{port}")
+    format!("http://{}", tunnel_authority(host, port))
 }
 
-pub fn local_tunnel_request_target(
-    host: &str,
-    port: u16,
-    path: &str,
-    query_string: &str,
-) -> String {
-    format!(
-        "{}{}",
-        local_tunnel_target_url(host, port),
-        path_with_query(path, query_string)
-    )
+fn tunnel_authority(host: &str, port: u16) -> String {
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+pub fn local_tunnel_request_target(base: &str, path: &str, query_string: &str) -> String {
+    format!("{}{}", base, path_with_query(path, query_string))
 }
 
 pub fn endpoint_receipt_parts(
@@ -491,13 +493,13 @@ pub fn listen_event_receipt(
 }
 
 pub fn tunnel_started_receipt(
+    local_target_url: &str,
     host: &str,
     port: u16,
     organization_id: Option<&str>,
     slug: Option<&str>,
 ) -> serde_json::Value {
     let session_resource_uri = tunnel_session_resource_uri(host, port);
-    let local_target_url = local_tunnel_target_url(host, port);
 
     serde_json::json!({
         "$schema": TUNNEL_RECEIPT_SCHEMA,
@@ -524,6 +526,7 @@ pub fn tunnel_started_receipt(
 }
 
 pub fn tunnel_event_receipt(
+    local_target_url: &str,
     event: &TunnelEvent,
     host: &str,
     port: u16,
@@ -534,12 +537,15 @@ pub fn tunnel_event_receipt(
         TunnelEvent::Connecting => {
             let mut receipt = tunnel_event_base("connecting", "connecting");
             receipt["resource_uri"] = serde_json::json!(tunnel_session_resource_uri(host, port));
-            receipt["local_target_url"] = serde_json::json!(local_tunnel_target_url(host, port));
+            receipt["local_target_url"] = serde_json::json!(local_target_url);
             receipt["organization_id"] = serde_json::json!(organization_id);
             receipt["requested_slug"] = serde_json::json!(requested_slug);
             receipt
         }
         TunnelEvent::TunnelEstablished {
+            session_id,
+            protocol_version,
+            settings,
             subdomain,
             tunnel_id,
             is_static,
@@ -549,13 +555,23 @@ pub fn tunnel_event_receipt(
             let mut receipt = tunnel_event_base("tunnel_established", "running");
             receipt["type"] = serde_json::json!("receipt");
             receipt["resource_uri"] = serde_json::json!(&tunnel_resource_uri);
+            receipt["session_id"] = serde_json::json!(session_id);
+            receipt["assigned"] = serde_json::json!(settings.assigned);
+            receipt["protocol_version"] = serde_json::json!(protocol_version);
+            receipt["capture_mode"] = serde_json::json!(settings.capture_mode);
+            receipt["limits"] = serde_json::json!(settings.limits);
+            receipt["offline_behavior"] = serde_json::json!(settings.offline_behavior);
+            receipt["buffered_count"] = serde_json::json!(settings.buffered_count);
+            receipt["replay_buffered"] = serde_json::json!(settings.replay_buffered);
+            receipt["session_resource_uri"] =
+                serde_json::json!(format!("hooklistener://tunnel/sessions/{session_id}"));
             receipt["tunnel_id"] = serde_json::json!(tunnel_id);
             receipt["tunnel_resource_uri"] = serde_json::json!(&tunnel_resource_uri);
             receipt["subdomain"] = serde_json::json!(subdomain);
             receipt["public_url"] = serde_json::json!(public_url);
             receipt["local_host"] = serde_json::json!(host);
             receipt["local_port"] = serde_json::json!(port);
-            receipt["local_target_url"] = serde_json::json!(local_tunnel_target_url(host, port));
+            receipt["local_target_url"] = serde_json::json!(local_target_url);
             receipt["organization_id"] = serde_json::json!(organization_id);
             receipt["requested_slug"] = serde_json::json!(requested_slug);
             receipt["is_static"] = serde_json::json!(is_static);
@@ -574,9 +590,10 @@ pub fn tunnel_event_receipt(
             method,
             path,
             headers,
-            body,
+            body_size,
             query_string,
             replay,
+            ..
         } => {
             let request_resource_uri = request_resource_uri(request_id);
             let mut receipt = tunnel_event_base("request_received", "received");
@@ -588,10 +605,10 @@ pub fn tunnel_event_receipt(
             receipt["path"] = serde_json::json!(path);
             receipt["query_string"] = serde_json::json!(redact_query_string(query_string));
             receipt["local_target_url"] = serde_json::json!(redact_url_query(
-                &local_tunnel_request_target(host, port, path, query_string)
+                &local_tunnel_request_target(local_target_url, path, query_string)
             ));
             receipt["headers"] = serde_json::json!(redact_tunnel_headers(headers));
-            receipt["body_size"] = serde_json::json!(body.as_ref().map(String::len).unwrap_or(0));
+            receipt["body_size"] = serde_json::json!(body_size);
             receipt
         }
         TunnelEvent::RequestForwarded {
@@ -599,7 +616,8 @@ pub fn tunnel_event_receipt(
             status,
             duration_ms,
             response_headers,
-            response_body,
+            response_body_size,
+            ..
         } => {
             let request_resource_uri = request_resource_uri(request_id);
             let mut receipt = tunnel_event_base("request_forwarded", "succeeded");
@@ -610,8 +628,7 @@ pub fn tunnel_event_receipt(
             receipt["duration_ms"] = serde_json::json!(duration_ms);
             receipt["response_headers"] =
                 serde_json::json!(redact_tunnel_headers(response_headers));
-            receipt["response_body_size"] =
-                serde_json::json!(response_body.as_ref().map(String::len).unwrap_or(0));
+            receipt["response_body_size"] = serde_json::json!(response_body_size);
             receipt
         }
         TunnelEvent::RequestFailed { request_id, error } => {
@@ -638,7 +655,7 @@ pub fn tunnel_event_receipt(
         TunnelEvent::ConnectionError(error) => {
             let mut receipt = tunnel_event_base("connection_error", "error");
             receipt["resource_uri"] = serde_json::json!(tunnel_session_resource_uri(host, port));
-            receipt["local_target_url"] = serde_json::json!(local_tunnel_target_url(host, port));
+            receipt["local_target_url"] = serde_json::json!(local_target_url);
             receipt["error"] = serde_json::json!(error);
             receipt["retryable"] = serde_json::json!(true);
             receipt["next_actions"] =
@@ -648,7 +665,7 @@ pub fn tunnel_event_receipt(
         TunnelEvent::Disconnected => {
             let mut receipt = tunnel_event_base("disconnected", "disconnected");
             receipt["resource_uri"] = serde_json::json!(tunnel_session_resource_uri(host, port));
-            receipt["local_target_url"] = serde_json::json!(local_tunnel_target_url(host, port));
+            receipt["local_target_url"] = serde_json::json!(local_target_url);
             receipt
         }
         TunnelEvent::Reconnecting {
@@ -658,7 +675,7 @@ pub fn tunnel_event_receipt(
         } => {
             let mut receipt = tunnel_event_base("reconnecting", "reconnecting");
             receipt["resource_uri"] = serde_json::json!(tunnel_session_resource_uri(host, port));
-            receipt["local_target_url"] = serde_json::json!(local_tunnel_target_url(host, port));
+            receipt["local_target_url"] = serde_json::json!(local_target_url);
             receipt["attempt"] = serde_json::json!(attempt);
             receipt["max_attempts"] = serde_json::json!(max_attempts);
             receipt["next_retry_in_secs"] = serde_json::json!(next_retry_in_secs);
@@ -667,7 +684,7 @@ pub fn tunnel_event_receipt(
         TunnelEvent::ReconnectFailed { reason } => {
             let mut receipt = tunnel_event_base("reconnect_failed", "failed");
             receipt["resource_uri"] = serde_json::json!(tunnel_session_resource_uri(host, port));
-            receipt["local_target_url"] = serde_json::json!(local_tunnel_target_url(host, port));
+            receipt["local_target_url"] = serde_json::json!(local_target_url);
             receipt["error"] = serde_json::json!(reason);
             receipt["retryable"] = serde_json::json!(false);
             receipt["next_actions"] = serde_json::json!([
@@ -709,7 +726,7 @@ pub fn tunnel_event_receipt(
         _ => {
             let mut receipt = tunnel_event_base("ignored", "ignored");
             receipt["resource_uri"] = serde_json::json!(tunnel_session_resource_uri(host, port));
-            receipt["local_target_url"] = serde_json::json!(local_tunnel_target_url(host, port));
+            receipt["local_target_url"] = serde_json::json!(local_target_url);
             receipt
         }
     }

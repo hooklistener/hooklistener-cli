@@ -7,7 +7,7 @@ use tokio::task::JoinHandle;
 
 use crate::api::ApiClient;
 use crate::cli::{parse_duration, parse_duration_within};
-use crate::commands::tunnel::run_anonymous_tunnel_activation;
+use crate::commands::tunnel::{LocalTargetArgs, run_anonymous_tunnel_activation};
 use crate::credentials::{ensure_valid_token, require_organization};
 use crate::output::Stylize;
 use crate::render::{
@@ -58,13 +58,12 @@ pub enum AnonAction {
     },
     /// Expose a local HTTP server without signing in
     Tunnel {
-        /// Local port to forward requests to
-        #[arg(short, long, default_value = "3000")]
-        port: u16,
-        /// Local host to forward to
-        #[arg(long, default_value = "localhost")]
-        host: String,
-        /// Stable public route name
+        #[command(flatten)]
+        local: LocalTargetArgs,
+        /// Save the claim locally and omit credentials from JSON (automatic in interactive mode)
+        #[arg(long)]
+        save_claim: bool,
+        /// Requested name, reserved only until expiry or claim
         #[arg(long)]
         name: Option<String>,
         /// Route lifetime, such as 300, 10m, or 30m
@@ -75,18 +74,15 @@ pub enum AnonAction {
             value_parser = parse_duration_within(Duration::from_secs(60), Duration::from_secs(1800))
         )]
         ttl: Duration,
-        /// Allow forwarding to a host that resolves outside loopback
-        #[arg(long)]
-        allow_non_loopback: bool,
     },
-    /// Claim an anonymous route into an organization
+    /// Keep a guest URL before expiry. Chosen names need a paid slot. Guest history is discarded
     Claim {
         /// Anonymous route ID (from `anon tunnel`)
         #[arg(value_name = "ROUTE_ID")]
         route_id: String,
-        /// Claim token (from `anon tunnel`)
+        /// Use an explicit claim token or - for stdin. Defaults to the locally saved claim
         #[arg(long, value_name = "CLAIM_TOKEN")]
-        token: String,
+        token: Option<String>,
         /// Organization ID (overrides the configured default)
         #[arg(short = 'o', long, value_name = "ORG_ID")]
         org: Option<String>,
@@ -182,18 +178,16 @@ pub async fn execute(
             }
         }
         AnonAction::Tunnel {
-            port,
-            host,
+            local,
+            save_claim,
             name,
             ttl,
-            allow_non_loopback,
         } => {
             run_anonymous_tunnel_activation(
-                host,
-                port,
+                local,
+                save_claim,
                 name,
                 ttl.as_secs(),
-                allow_non_loopback,
                 json,
                 update_handle,
             )
@@ -205,12 +199,26 @@ pub async fn execute(
             org,
         } => {
             let mut config = config::Config::load()?;
-            let organization_id = require_organization(org, &config)?;
+            let organization_id = require_organization(org.clone(), &config)?;
             let access_token = ensure_valid_token(&mut config).await?;
             let client = ApiClient::with_organization(access_token, Some(organization_id.clone()))?;
+            let saved = token
+                .is_none()
+                .then(|| super::guest_claim::path(&route_id))
+                .transpose()?;
+            let token = match token {
+                Some(value) if value == "-" => {
+                    super::guest_claim::read_token(std::io::stdin().lock())?
+                }
+                Some(value) => value,
+                None => super::guest_claim::load(saved.as_ref().expect("saved token path"))?,
+            };
             let claimed = client
                 .claim_anonymous_tunnel_route(&route_id, &token)
                 .await?;
+            if let Some(path) = saved {
+                let _ = std::fs::remove_file(path);
+            }
 
             if json {
                 print_json(&serde_json::json!({
@@ -236,6 +244,23 @@ pub async fn execute(
                 print_field(
                     "ORGANIZATION",
                     sanitize_terminal(&organization_id, TerminalTextLayout::Inline).dim(),
+                );
+                if claimed.assigned {
+                    print_field(
+                        "ASSIGNED",
+                        "The default URL for this organization. No paid slot used.",
+                    );
+                }
+                print_field(
+                    "TARGET",
+                    "Defaults to localhost:3000. Add --port or --target to match your guest server.",
+                );
+                print_field(
+                    "RECONNECT",
+                    super::tunnel::connect_command(
+                        (!claimed.assigned).then_some(claimed.slug.as_str()),
+                        org.as_deref(),
+                    ),
                 );
                 print_field("CAPTURES TRANSFERRED", "0");
                 print_field(
