@@ -46,14 +46,18 @@ hooklistener --version
 
 ## Quick start
 
-Sign in, then expose your local server with a public HTTPS URL:
+For a 15-minute guest URL, run `hooklistener anon tunnel 3000`. To start a signed-in tunnel, run the following commands.
 
 ```bash
 hooklistener login
-hooklistener tunnel --port 3000
+hooklistener tunnel 3000
 ```
 
-Use the public URL printed by the CLI as the callback URL in Stripe, GitHub, Shopify, or any other webhook provider. Incoming requests and responses appear in the live terminal view.
+Wait for the connected state, then use the returned HTTPS URL as your callback. The sender receives your local handler's response. Add `--check` to test a TCP connection before starting, or use `--target https://localhost:8443/webhooks` for a trusted HTTPS server and base path.
+
+In the assigned URL pilot, a confirmed member's first tunnel gets one reusable address for the whole organization, including on free plans. Run `hooklistener tunnel 3000 --ephemeral` for a temporary address. If you already have a generated guest URL you want to keep, claim it before that first signed-in start.
+
+To debug a failed callback, start with `hooklistener tunnel 3000 --capture-replay`. Select a completed request and press `r`. The CLI shows the original and new status, the retry duration and whether the response body changed. This can repeat side effects. Signature timestamps can expire. Only complete inputs with bodies up to 64 KiB and [bounded metadata](docs/tunnel-authenticated-beta.md#manual-local-replay) are eligible. Inputs stay in interactive memory. The default live v3 stream only stores metadata on the service.
 
 If the provider already sends events to a Hooklistener debug endpoint, forward those events to your local app instead:
 
@@ -79,13 +83,15 @@ Expose localhost directly with a bounded 15-minute anonymous route:
 hooklistener anon tunnel --port 3000 --name stable-demo
 ```
 
-Save the route and claim tokens printed before the live view starts. After
-signing in, move the stable name into your organization without transferring
-any pre-claim captures:
+Press `g` in the tunnel view to copy the claim command. The CLI stores the claim token privately. Before the countdown ends, sign in on the same machine and run the copied command in an organization with an available static slot. Claiming discards guest history. Reconnect using the same name.
 
 ```bash
-hooklistener anon claim <route-id> --token <claim-token> --org <organization-id>
+hooklistener login
+hooklistener anon claim "$ROUTE_ID"
+hooklistener tunnel 3000 --slug stable-demo
 ```
+
+Use `--save-claim` when scripting a guest tunnel. Legacy guest bootstrap JSON without the flag contains credentials. See [guest handoff](docs/tunnel-anonymous-routes.md) for private stdin input and expiry.
 
 To create a capture-only temporary endpoint instead:
 
@@ -109,7 +115,19 @@ Duration flags accept a bare number of seconds (`--ttl 3600`) or a unit suffix (
 | Share a captured request | `hooklistener share` | A teammate needs access to a payload and its forwarding history |
 | Check an HTTP endpoint | `hooklistener monitor` | You need recurring uptime checks and failure visibility |
 
-Reserved static tunnel slugs depend on your Hooklistener plan.
+### Keep a callback URL across restarts
+
+Run `hooklistener static-tunnel list` to check for an assigned URL. In participating organizations, the same `hooklistener tunnel 3000` command reconnects it after a restart. You can change the local port. An assigned URL rejects offline requests and uses no paid slots. Outside the pilot an unnamed start gets a temporary URL.
+
+A custom name or offline queue requires an available paid static slot. New reservations reject requests while offline by default. To accept offline requests, explicitly enable buffering when reserving the name.
+
+```bash
+hooklistener static-tunnel create invoice-demo --offline-behavior buffer
+hooklistener static-tunnel list
+hooklistener tunnel 3000 --slug invoice-demo
+```
+
+The sender gets HTTP 202 after successful storage, which may stop provider retries. Your local app runs later. For synchronous handshakes leave buffering off. Add `--no-replay-buffered` to leave the queue untouched on reconnect. Connect again without it to drain the queue.
 
 Tunnel requests are forwarded concurrently, so a slow local response does not block later
 requests. If the WebSocket disconnects, in-flight work is cancelled and never replayed; static
@@ -139,9 +157,9 @@ hooklistener tunnel detach <session-id> --reason "switching machines"
 hooklistener tunnel stop <session-id> --reason "deployment complete"
 ```
 
-`hooklistener tunnel --port 3000` remains an alias for `tunnel start`. Target flags given before a subcommand set defaults; the same flag on the subcommand overrides them. Every lifecycle command negotiates the authenticated tunnel contract first; an incompatible schema major fails before relay activation.
+`hooklistener tunnel 3000`, `hooklistener tunnel --port 3000` and `hooklistener tunnel start --port 3000` select the same target. Use a URL or a host and port across the whole command. Every lifecycle command negotiates the authenticated contract before activation.
 
-`tunnel` and `listen` are authenticated beta relay modes and require an organization enabled by Hooklistener. Every connection exchanges the account credential for a short-lived, single-use ticket scoped to its mode, route, organization, and pinned target. `anon tunnel` uses a separate public bootstrap with a 1 MiB body limit, per-route request limits, short expiry, and no authenticated capture access. See [the authenticated beta guide](docs/tunnel-authenticated-beta.md) and [the anonymous route guide](docs/tunnel-anonymous-routes.md).
+`tunnel` and `listen` exchange the account credential for a single-use ticket scoped to the mode, route, organization and pinned target. Guest routes use a separate public bootstrap with a 1 MiB request body limit, per-route request limits, short expiry and no authenticated capture access. See the [authenticated guide](docs/tunnel-authenticated-beta.md) and [guest guide](docs/tunnel-anonymous-routes.md).
 
 ## Work with captured requests
 
@@ -317,7 +335,7 @@ Long-running `listen --json` and `tunnel --json` commands emit newline-delimited
 ```bash
 hooklistener --json listen <endpoint-slug>
 hooklistener --json tunnel --port 3000
-hooklistener --json anon tunnel --port 3000 --ttl 900
+hooklistener --json anon tunnel 3000 --ttl 900 --save-claim
 hooklistener --json tunnel events --cursor <cursor> --follow
 ```
 

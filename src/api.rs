@@ -353,6 +353,8 @@ pub struct AnonymousTunnelRouteCreated {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClaimedAnonymousTunnelRoute {
+    #[serde(default)]
+    pub assigned: bool,
     pub id: String,
     pub slug: String,
     pub kind: String,
@@ -651,6 +653,10 @@ pub struct DebugRequestForwardDetail {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StaticTunnelSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffered_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline_behavior: Option<String>,
     pub id: String,
     pub slug: String,
     #[serde(default)]
@@ -659,8 +665,12 @@ pub struct StaticTunnelSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StaticTunnelsResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_url: Option<StaticTunnelSummary>,
+    #[serde(default)]
+    pub assigned_url_enabled: bool,
     pub static_tunnels: Vec<StaticTunnelSummary>,
-    pub limit: u64,
+    pub limit: i64,
     pub used: u64,
 }
 
@@ -717,7 +727,8 @@ pub struct TunnelSessionResource {
 pub struct TunnelCaptureResource {
     pub id: String,
     pub organization_id: String,
-    pub route_id: String,
+    #[serde(default)]
+    pub route_id: Option<String>,
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
@@ -740,8 +751,15 @@ pub struct TunnelAttemptResource {
     pub id: String,
     pub organization_id: String,
     pub capture_id: String,
-    pub session_id: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
     pub attempt_number: u64,
+    #[serde(default)]
+    pub delivery_kind: Option<String>,
+    #[serde(default)]
+    pub replay_of_delivery_id: Option<String>,
+    #[serde(default)]
+    pub response_status: Option<u16>,
     pub fence: u64,
     pub status: String,
     pub deadline_at: String,
@@ -1767,10 +1785,15 @@ impl ApiClient {
         organization_id: &str,
         slug: &str,
         name: Option<&str>,
+        offline_behavior: &str,
     ) -> Result<StaticTunnelCreateResponse> {
         let path = format!("/api/v1/organizations/{}/static-tunnels", organization_id);
         let mut body = serde_json::Map::new();
         body.insert("slug".to_string(), Value::String(slug.to_string()));
+        body.insert(
+            "offline_behavior".into(),
+            Value::String(offline_behavior.into()),
+        );
         if let Some(name_value) = name {
             body.insert("name".to_string(), Value::String(name_value.to_string()));
         }
@@ -3096,6 +3119,15 @@ mod tests {
         }))
         .unwrap();
 
+        assert_eq!(capture.route_id.as_deref(), Some("route-123"));
+        let mut endpoint = serde_json::to_value(&capture).unwrap();
+        endpoint["origin"] = serde_json::json!("endpoint");
+        endpoint["route_id"] = serde_json::Value::Null;
+        endpoint["session_id"] = serde_json::Value::Null;
+        endpoint["endpoint_id"] = serde_json::json!("endpoint-1");
+        let from_endpoint: TunnelCaptureResource = serde_json::from_value(endpoint).unwrap();
+        assert!(from_endpoint.route_id.is_none());
+        assert_eq!(from_endpoint.endpoint_id.as_deref(), Some("endpoint-1"));
         let output = serde_json::to_string(&capture).unwrap();
         assert!(!output.contains("authorization"));
         assert!(!output.contains("Bearer secret"));

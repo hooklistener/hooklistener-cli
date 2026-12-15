@@ -126,7 +126,7 @@ impl TunnelForwarder {
             request_body,
             response_started,
             pump: request_body_pump,
-        } = spawn_v3_request_body_bridge(body, consumption_tx);
+        } = spawn_v3_request_body_bridge(self.capture_replay, body, consumption_tx);
         request = request.body(request_body);
 
         let reporter_writer = writer.clone();
@@ -176,8 +176,8 @@ impl TunnelForwarder {
             }
         };
 
-        match request_body_pump.await {
-            Ok(Ok(())) => {}
+        let captured = match request_body_pump.await {
+            Ok(Ok(bytes)) => bytes,
             Ok(Err(error)) => {
                 consumption_reporter.abort();
                 return self
@@ -204,7 +204,7 @@ impl TunnelForwarder {
                     )
                     .await;
             }
-        }
+        };
 
         match consumption_reporter.await {
             Ok(Ok(())) => {}
@@ -522,6 +522,18 @@ impl TunnelForwarder {
             body.push_str(&format!("\n… [{} bytes total]", evidence.bytes));
         }
         self.emit_presentation(TunnelEvent::RequestForwarded {
+            response_body_size: evidence.bytes,
+            replay_input: captured.and_then(|body| {
+                self.replay_input(
+                    &stream_id.to_string(),
+                    &start.method,
+                    &start.path,
+                    &start.query_string,
+                    &start.headers,
+                    &body,
+                )
+                .map(|input| input.complete(evidence.sha256, limits.max_response_body_bytes))
+            }),
             request_id: stream_id.to_string(),
             status,
             duration_ms: started_at.elapsed().as_millis() as u64,
@@ -728,6 +740,7 @@ impl TunnelForwarder {
 
                 let headers = bounded_presentation_headers(incoming.start.headers.iter().cloned());
                 self.emit_presentation(TunnelEvent::RequestReceived {
+                    body_size: incoming.start.content_length,
                     request_id: stream_id.to_string(),
                     method: incoming.start.method.clone(),
                     path: bounded_presentation_text(&incoming.start.path),

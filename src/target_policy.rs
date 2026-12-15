@@ -111,10 +111,19 @@ impl TargetPolicy {
             .ok_or_else(|| {
                 TargetPolicyError::new("target_authority_invalid", "Target host is required")
             })?
+            .trim_start_matches('[')
+            .trim_end_matches(']')
             .to_ascii_lowercase();
         let port = url.port_or_known_default().ok_or_else(|| {
             TargetPolicyError::new("target_port_invalid", "Target port is required")
         })?;
+
+        if port == 0 {
+            return Err(TargetPolicyError::new(
+                "target_port_invalid",
+                "Target port must be between 1 and 65535",
+            ));
+        }
 
         let resolved = tokio::net::lookup_host((host.as_str(), port))
             .await
@@ -230,6 +239,24 @@ impl TargetPolicy {
         target.set_query(query.filter(|value| !value.is_empty()));
         target.set_fragment(None);
         Ok(target)
+    }
+
+    pub async fn check_tcp(&self) -> Result<(), TargetPolicyError> {
+        let connection = tokio::net::TcpStream::connect(self.pinned_addresses.as_slice());
+        match tokio::time::timeout(Duration::from_secs(3), connection).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(err)) => Err(TargetPolicyError::new(
+                "target_unreachable",
+                format!(
+                    "Cannot connect to {}: {err}. Check that your local server is listening.",
+                    self.display_url()
+                ),
+            )),
+            Err(_) => Err(TargetPolicyError::new(
+                "target_timeout",
+                "Local TCP connection timed out after 3 seconds",
+            )),
+        }
     }
 
     pub fn http_client(&self) -> Result<Client, TargetPolicyError> {

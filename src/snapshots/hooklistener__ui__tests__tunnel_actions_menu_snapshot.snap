@@ -14,7 +14,7 @@ expression: snapshot
    ID       Age    Method   Path    │  Tab    View pinned only                    │ Duration   Size     From
                                     │  D      Details                             │
  ▸ req-sn   now    POST     /webhook│  P      Pin request                         │ 42ms       34b      --
-                                    │  R      Replay                              │
+                                    │  R      Replay  exact input unavailable     │
                                     │  U      Copy request URL                    │
                                     │  I      Copy request ID                     │
                                     │  C      Copy base URL                       │

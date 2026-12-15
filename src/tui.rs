@@ -26,9 +26,10 @@ pub fn spawn_tunnel_forwarder_manager(
     host: String,
     port: u16,
     org: Option<String>,
-    slug: Option<String>,
+    route: tunnel::UrlChoice,
     target: target_policy::TargetPolicy,
     event_tx: mpsc::Sender<TunnelEvent>,
+    capture_replay: bool,
     replay_buffered: bool,
     anonymous_route: Option<(String, String, Option<api::RelayTicket>)>,
 ) -> mpsc::UnboundedSender<()> {
@@ -39,11 +40,12 @@ pub fn spawn_tunnel_forwarder_manager(
             .as_ref()
             .map(|(id, token, _ticket)| (id.clone(), token.clone(), None));
         let mut worker = tokio::spawn(run_tunnel_forwarder_connection(
+            capture_replay,
             access_token_rx.clone(),
             host.clone(),
             port,
             org.clone(),
-            slug.clone(),
+            route.clone(),
             target.clone(),
             event_tx.clone(),
             replay_buffered,
@@ -58,11 +60,12 @@ pub fn spawn_tunnel_forwarder_manager(
             while reconnect_rx.try_recv().is_ok() {}
 
             worker = tokio::spawn(run_tunnel_forwarder_connection(
+                capture_replay,
                 access_token_rx.clone(),
                 host.clone(),
                 port,
                 org.clone(),
-                slug.clone(),
+                route.clone(),
                 target.clone(),
                 event_tx.clone(),
                 replay_buffered,
@@ -79,11 +82,12 @@ pub fn spawn_tunnel_forwarder_manager(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_tunnel_forwarder_connection(
+    capture_replay: bool,
     access_token_rx: watch::Receiver<String>,
     host: String,
     port: u16,
     org: Option<String>,
-    slug: Option<String>,
+    route: tunnel::UrlChoice,
     target: target_policy::TargetPolicy,
     event_tx: mpsc::Sender<TunnelEvent>,
     replay_buffered: bool,
@@ -95,11 +99,12 @@ pub async fn run_tunnel_forwarder_connection(
         port,
         target,
         org,
-        slug,
+        route,
         event_tx,
         replay_buffered,
     );
 
+    tunnel_forwarder.capture_replay = capture_replay;
     if let Some((route_id, route_token, initial_ticket)) = anonymous_route {
         tunnel_forwarder =
             tunnel_forwarder.with_anonymous_route(route_id, route_token, initial_ticket);
@@ -114,17 +119,16 @@ pub async fn run_tunnel_forwarder_connection(
 }
 
 pub fn spawn_tunnel_replay(
-    replay_request: app::TunnelReplayRequest,
+    replay_request: std::sync::Arc<tunnel::TunnelReplayRequest>,
     event_tx: mpsc::Sender<TunnelEvent>,
 ) {
     tokio::spawn(async move {
-        let request_id = replay_request.request_id.clone();
+        let request_id = replay_request.request_id().to_owned();
         let replay_result = replay_request.send().await;
         let event = match replay_result {
             Ok(outcome) => TunnelEvent::ReplayCompleted {
                 request_id,
-                status: outcome.status,
-                duration_ms: outcome.duration_ms,
+                outcome,
             },
             Err(error) => TunnelEvent::ReplayFailed {
                 request_id,
@@ -194,10 +198,14 @@ where
                     subdomain,
                     tunnel_id,
                     is_static,
+                    settings,
+                    ..
                 } => {
                     app.tunnel_subdomain = Some(subdomain);
                     app.tunnel_id = Some(tunnel_id);
                     app.tunnel_is_static = is_static;
+                    app.static_route_settings = is_static.then_some(settings);
+                    app.tunnel_error = None;
                     app.tunnel_connected = true;
                     app.tunnel_connected_at = Some(std::time::Instant::now());
                 }
@@ -220,11 +228,16 @@ where
                     path,
                     headers,
                     body,
+                    body_size,
                     query_string,
                     replay: _,
                 } => {
                     use std::time::Instant;
                     let tunnel_request = app::TunnelRequest {
+                        body_size,
+                        response_body_size: None,
+                        replay_input: None,
+                        last_replay: None,
                         request_id,
                         method,
                         path,
@@ -243,6 +256,8 @@ where
                     app.tunnel_stats.total += 1;
                 }
                 TunnelEvent::RequestForwarded {
+                    response_body_size,
+                    replay_input,
                     request_id,
                     status,
                     duration_ms,
@@ -255,8 +270,14 @@ where
                         .iter_mut()
                         .find(|r| r.request_id == request_id)
                     {
+                        if let Some(input) = &replay_input {
+                            req.body_size = Some(input.body_size());
+                            req.body = app::truncate_body(input.preview());
+                        }
+                        req.replay_input = replay_input;
                         req.status = Some(status);
                         req.completed_at = Some(std::time::Instant::now());
+                        req.response_body_size = Some(response_body_size);
                         req.response_headers = Some(response_headers);
                         req.response_body = app::truncate_body(response_body);
                     }
@@ -284,24 +305,48 @@ where
                 }
                 TunnelEvent::ReplayCompleted {
                     request_id,
-                    status,
-                    duration_ms,
+                    outcome,
                 } => {
+                    let status = outcome.status;
+                    let duration_ms = outcome.duration_ms;
+                    app.tunnel_replay_in_progress = false;
+                    let original = app
+                        .tunnel_requests
+                        .iter_mut()
+                        .find(|r| r.request_id == request_id)
+                        .and_then(|req| {
+                            req.last_replay = Some(outcome);
+                            req.status
+                        });
+                    let previous = original
+                        .map(|code| format!("{code} → "))
+                        .unwrap_or_default();
                     app.set_tunnel_feedback(
-                        FeedbackKind::Success,
-                        format!("Replayed {request_id} {status} {duration_ms}ms"),
+                        if status >= 400 {
+                            FeedbackKind::Warning
+                        } else {
+                            FeedbackKind::Success
+                        },
+                        format!(
+                            "Replay {previous}{status} in {duration_ms}ms · {} · {request_id}",
+                            outcome.body_comparison()
+                        ),
                     );
                 }
                 TunnelEvent::ReplayFailed { request_id, error } => {
+                    app.tunnel_replay_in_progress = false;
                     app.set_tunnel_feedback(
                         FeedbackKind::Error,
-                        format!("Replay {request_id} failed: {error}"),
+                        format!("Replay uncertain. Check your handler before retrying. {error} · {request_id}"),
                     );
                 }
                 TunnelEvent::BufferedSummary {
                     count,
                     oldest_captured_at: _,
                 } => {
+                    if let Some(settings) = &mut app.static_route_settings {
+                        settings.buffered_count = Some(count);
+                    }
                     if count > 0 {
                         app.set_tunnel_feedback(
                             FeedbackKind::Info,
@@ -314,8 +359,14 @@ where
                 }
                 TunnelEvent::BufferedReplayed { capture_id, status } => {
                     app.set_tunnel_feedback(
-                        FeedbackKind::Success,
-                        format!("Replayed buffered {capture_id} → {status}"),
+                        if status >= 400 {
+                            FeedbackKind::Warning
+                        } else {
+                            FeedbackKind::Success
+                        },
+                        format!(
+                            "Sender received 202 · App returned {status} on replay · {capture_id}"
+                        ),
                     );
                 }
                 TunnelEvent::BufferedReplayFailed { capture_id, reason } => {
@@ -375,6 +426,7 @@ where
 
             if let Some(replay_request) = app.take_tunnel_replay_request() {
                 if let Some(tx) = tunnel_event_tx.as_ref() {
+                    app.tunnel_replay_in_progress = true;
                     spawn_tunnel_replay(replay_request, tx.clone());
                 } else {
                     app.set_tunnel_feedback(FeedbackKind::Warning, "Replay unavailable");

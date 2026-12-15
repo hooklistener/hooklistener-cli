@@ -5,7 +5,9 @@ lifecycle. It automatically selects the highest protocol advertised by the
 relay ticket; tickets from older services safely select protocol v2 and its 16
 MiB local body limit.
 
-The service controls rollout centrally:
+URL selection works independently of the transport. An authenticated, unnamed direct start requests `route.prefer_assigned: true` in the relay plan. Both transport versions read `assigned` from the join reply, defaulting to false on older services. Use `--ephemeral` to opt out or `--slug` for a specific reservation. See [reusing a URL](tunnel-authenticated-beta.md#reusing-a-url).
+
+The service controls rollout centrally.
 
 ```text
 Service: TUNNEL_V3_ENABLED=true
@@ -21,6 +23,8 @@ indefinitely.
 The relay-ticket capability is `[3, 2]` while the service rollout is enabled
 and `[2]` otherwise. Missing capability metadata defaults to v2. There is no
 customer-facing CLI environment switch.
+
+Interactive `--capture-replay` can retain a separate bounded input in CLI memory. The copy is discarded on overflow or incomplete verification. This [local retry](tunnel-authenticated-beta.md#manual-local-replay) does not change metadata-only service capture or the negotiated transport limits.
 
 ## Why v3 uses a separate wire path
 

@@ -135,6 +135,10 @@ pub async fn stream_listen_json_events(
     target_url: &str,
     endpoint: Option<&api::DebugEndpointSummary>,
 ) -> Result<()> {
+    // A receipt can win select! while Ctrl+C is pending. Keep the same
+    // listener registered across events so the interrupt is still observed.
+    let interrupt = tokio::signal::ctrl_c();
+    tokio::pin!(interrupt);
     let mut sequence = 1_u64;
     loop {
         tokio::select! {
@@ -154,7 +158,7 @@ pub async fn stream_listen_json_events(
                     return Err(anyhow!("Connection lost: {reason}"));
                 }
             }
-            signal = tokio::signal::ctrl_c() => {
+            signal = &mut interrupt => {
                 signal?;
                 let mut receipt = command_event_receipt(
                     LISTEN_EVENT_SCHEMA,

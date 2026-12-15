@@ -259,10 +259,11 @@ pub(crate) async fn acknowledge_v3_response_window(
 pub(crate) struct V3RequestBodyBridge {
     pub(crate) request_body: reqwest::Body,
     pub(crate) response_started: watch::Sender<bool>,
-    pub(crate) pump: tokio::task::JoinHandle<Result<()>>,
+    pub(crate) pump: tokio::task::JoinHandle<Result<Option<Vec<u8>>>>,
 }
 
 pub(crate) fn spawn_v3_request_body_bridge(
+    capture_replay: bool,
     source: tunnel_v3::BodyPipeReceiver,
     consumption_tx: mpsc::Sender<tunnel_v3::WindowUpdate>,
 ) -> V3RequestBodyBridge {
@@ -273,6 +274,7 @@ pub(crate) fn spawn_v3_request_body_bridge(
     let (local_tx, local_rx) = mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(1);
     let (response_started, response_started_rx) = watch::channel(false);
     let pump = tokio::spawn(run_v3_request_body_pump(
+        capture_replay,
         source,
         consumption_tx,
         local_tx,
@@ -290,17 +292,19 @@ pub(crate) fn spawn_v3_request_body_bridge(
 }
 
 pub(crate) async fn run_v3_request_body_pump(
+    capture_replay: bool,
     mut source: tunnel_v3::BodyPipeReceiver,
     consumption_tx: mpsc::Sender<tunnel_v3::WindowUpdate>,
     local_tx: mpsc::Sender<std::result::Result<Bytes, std::io::Error>>,
     mut response_started: watch::Receiver<bool>,
-) -> Result<()> {
+) -> Result<Option<Vec<u8>>> {
+    let mut captured = capture_replay.then(Vec::new);
     let mut local_tx = Some(local_tx);
 
     loop {
         let chunk = match source.recv().await {
             Ok(Some(chunk)) => chunk,
-            Ok(None) => return Ok(()),
+            Ok(None) => return Ok(captured),
             Err(reason) => {
                 if let Some(sender) = local_tx.take() {
                     let _ = sender.try_send(Err(std::io::Error::new(
@@ -311,6 +315,15 @@ pub(crate) async fn run_v3_request_body_pump(
                 return Err(anyhow!(reason));
             }
         };
+
+        if let Some(bytes) = &mut captured {
+            if bytes.len() + chunk.data.len() <= super::replay::MAX_REPLAY_BODY {
+                bytes.extend_from_slice(&chunk.data);
+            } else {
+                // Never offer a retained prefix for replay.
+                captured = None;
+            }
+        }
 
         if let Some(sender) = local_tx.take()
             && !*response_started.borrow()

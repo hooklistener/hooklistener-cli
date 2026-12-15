@@ -1131,8 +1131,12 @@ class ReleaseWorkflowTest(unittest.TestCase):
         )
 
         inventory = source(V3_TEST_INVENTORY).splitlines()
-        self.assertEqual(len(inventory), 32)
-        self.assertEqual(len(set(inventory)), 32)
+        self.assertEqual(len(inventory), 33)
+        self.assertEqual(len(set(inventory)), 33)
+        self.assertIn(
+            "tunnel::tests::protocol_v3_replay_requires_complete_verified_stream_and_explicit_capture",
+            inventory,
+        )
         self.assertIn(
             "fixtures/tunnel_v3_release_test_inventory.txt",
             source(V3_TEST_GATE),
