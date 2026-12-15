@@ -1,6 +1,11 @@
 # Changelog
 
-## 1.14.0 (unreleased)
+## 1.14.1 (2026-12-15)
+
+- The npm package now includes signed provenance linking it to the GitHub
+  Actions workflow and source commit that published it. CLI behavior is unchanged.
+
+## 1.14.0 (2026-12-15)
 
 ### Starting a tunnel
 

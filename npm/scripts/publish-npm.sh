@@ -4,9 +4,7 @@ set -euo pipefail
 # Usage: publish-npm.sh <version> <package-tarball> <expected-integrity>
 # Example: publish-npm.sh 1.8.0 /tmp/hooklistener-1.8.0.tgz sha512-...
 #
-# Expects:
-#   - NODE_AUTH_TOKEN or NPM_TOKEN environment variable to be set
-#   - Working directory is the repository root
+# Run from the repository root in the release workflow's publish-npm job.
 
 VERSION="${1:?Missing exact version}"
 PACKAGE_TARBALL="${2:?Missing exact package tarball}"
@@ -52,14 +50,21 @@ if [[ "${actual_integrity}" != "${EXPECTED_INTEGRITY}" ]]; then
   exit 1
 fi
 
-NODE_AUTH_TOKEN="${NODE_AUTH_TOKEN:-${NPM_TOKEN:-}}"
-if [[ -z "${NODE_AUTH_TOKEN}" ]]; then
-  echo "::error::npm publication requires an effective auth token."
+if [[ "${GITHUB_ACTIONS:-}" != "true" || -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ||
+      -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]]; then
+  echo "::error::npm trusted publishing requires GitHub Actions with id-token: write."
   exit 1
 fi
-export NODE_AUTH_TOKEN
+
+# npm can fall back to configured credentials if the OIDC exchange fails.
+if [[ -n "${NPM_TOKEN:-}" || -n "${NODE_AUTH_TOKEN:-}" || -n "${NPM_ID_TOKEN:-}" ]]; then
+  echo "::error::Remove explicit npm tokens from the trusted publishing job."
+  exit 1
+fi
+export NPM_CONFIG_USERCONFIG=/dev/null
 
 echo "Publishing hooklistener@${VERSION}..."
-npm publish "${PACKAGE_TARBALL}" --access public --ignore-scripts
+npm publish "${PACKAGE_TARBALL}" --access public --ignore-scripts \
+  --registry=https://registry.npmjs.org --provenance
 
 echo "npm package published successfully!"

@@ -125,11 +125,9 @@ Prepare each version in a normal pull request. `Cargo.toml`, the root
 The repository's `release.toml` can prepare the local Cargo version commit, but
 it intentionally cannot tag, push, or publish.
 
-The owner-approved setup uses **repository-level Actions secrets** for
-publishing and supports solo-maintainer releases. The second-person approval
-requirements were removed in [PR #41](https://github.com/hooklistener/hooklistener-cli/pull/41);
-repository-scoped publishing credentials are intentional, not a temporary
-release exception.
+The [solo-maintainer release policy](https://github.com/hooklistener/hooklistener-cli/pull/41)
+uses npm trusted publishing and repository-level Actions secrets for crates.io
+and Homebrew.
 
 Before merging the version pull request or creating its tag, repository
 administrators must verify these controls:
@@ -139,10 +137,14 @@ administrators must verify these controls:
   versions. A second-person environment approval is not required by the
   solo-maintainer policy; any additional protections actually configured must
   still be satisfied, not bypassed.
-- Keep `CARGO_REGISTRY_TOKEN`, `NPM_TOKEN`, and `HOMEBREW_TAP_TOKEN` as
-  repository-level Actions secrets. Jobs using the `release` environment inherit
-  them; environment-scoped copies are not required. Avoid same-name environment
-  secrets that would unexpectedly override the repository values. Use
+- In the [npm package settings](https://www.npmjs.com/package/hooklistener/access),
+  check the GitHub Actions trusted publisher for `hooklistener`. Set the owner
+  to `hooklistener`, repository to `hooklistener-cli`, workflow filename to
+  `release.yml` and environment to `release`. Allow direct `npm publish`.
+  Leave separate `npm dist-tag` access off. A new connection must complete
+  its [first publish within two days](https://docs.npmjs.com/trusted-publishers/#trusted-publisher-configuration-expiry).
+- Keep `CARGO_REGISTRY_TOKEN` and `HOMEBREW_TAP_TOKEN` as repository-level
+  Actions secrets. Avoid environment secrets that override them. Use
   least-privilege tokens and rotate them periodically and immediately after
   suspected exposure.
 - Apply effective `main` rules—not merely an active ruleset with no matching
@@ -186,8 +188,14 @@ null/unmatched deployment policy, or unavailable effective publishing credential
 blocks release. An empty environment-secret list or the absence of a
 second-person approval gate alone does **not** block release under this policy.
 
-The release workflow checks readable governance metadata and nonempty effective
-publisher credentials; it does not prove their storage scope or token permissions.
+The release workflow checks readable governance metadata and the presence of
+crates.io and Homebrew credentials. The npm job runs on a GitHub-hosted runner
+with `id-token: write`. The pinned npm CLI exchanges the GitHub OIDC identity
+for short-lived access and signs provenance for the checked tarball. Keep CI,
+verification and publication on the same Node and npm versions. If npm rejects
+the exchange, check the exact publisher fields above before retrying. Keep
+static npm credentials out of the workflow.
+
 An administrator must verify that the repository secrets match the approved
 setup and review bypass actors manually. Check that the sole `v*.*.*` deployment
 policy has type **tag** in the API response or environment settings; a branch
@@ -220,7 +228,8 @@ behind a newer version; if its exact GitHub release is already stable, the
 workflow verifies it without moving GitHub Latest backward.
 
 A release is stable only after the exact version and contents are confirmed on
-crates.io, npm, the Homebrew tap, and the non-prerelease GitHub release. Until
+crates.io, npm, the Homebrew tap, and the non-prerelease GitHub release. Check
+the npm provenance link for the release workflow and tagged commit. Until
 all four agree, treat it as an incomplete release.
 
 ## Getting Help
