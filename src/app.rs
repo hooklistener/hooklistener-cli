@@ -13,6 +13,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use time::UtcDateTime;
 use unicode_segmentation::UnicodeSegmentation;
 
 #[cfg(unix)]
@@ -147,7 +148,7 @@ pub struct TunnelRequest {
     pub path: String,
     pub received_at: std::time::Instant,
     pub status: Option<u16>,
-    pub captured_at: chrono::DateTime<chrono::Utc>,
+    pub captured_at: UtcDateTime,
     pub duration_ms: Option<u64>,
     pub error: Option<String>,
     pub headers: HashMap<String, String>,
@@ -399,7 +400,7 @@ pub struct App {
     pub guest_route_id: Option<uuid::Uuid>,
     pub guest_named: bool,
     pub static_route_settings: Option<crate::tunnel::SessionSettings>,
-    pub guest_expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub guest_expires_at: Option<UtcDateTime>,
     pub tunnel_target_url: String,
     pub tunnel_org_id: Option<String>,
     pub tunnel_error: Option<String>,
@@ -1866,7 +1867,7 @@ impl App {
     pub fn guest_claim_command(&self) -> Option<String> {
         if self
             .guest_expires_at
-            .is_some_and(|expiry| expiry <= chrono::Utc::now())
+            .is_some_and(|expiry| expiry <= UtcDateTime::now())
         {
             return None;
         }
@@ -2157,7 +2158,7 @@ impl App {
 
         let webhook_req = WebhookRequest {
             id: tunnel_req.request_id,
-            timestamp: tunnel_req.captured_at.timestamp(),
+            timestamp: tunnel_req.captured_at.unix_timestamp(),
             remote_addr: "Tunnel".to_string(),
             headers: tunnel_req.headers,
             content_length: tunnel_req.body_size.unwrap_or_default() as i64,
@@ -2165,7 +2166,7 @@ impl App {
             url: public_path,
             path: Some(tunnel_req.path),
             query_params: parse_query_string(&tunnel_req.query_string),
-            created_at: tunnel_req.captured_at.to_rfc3339(),
+            created_at: crate::timestamps::rfc3339(tunnel_req.captured_at),
             body_preview: tunnel_req.body,
             body: None,
         };
@@ -2282,7 +2283,7 @@ mod tests {
             path: path.to_string(),
             received_at: std::time::Instant::now(),
             status,
-            captured_at: chrono::Utc::now(),
+            captured_at: UtcDateTime::now(),
             duration_ms: status.map(|_| 0),
             error: None,
             headers: HashMap::new(),
@@ -3328,12 +3329,12 @@ mod tests {
         let mut app = make_app_with_state(AppState::Tunneling);
         let route = uuid::Uuid::new_v4();
         app.guest_route_id = Some(route);
-        app.guest_expires_at = Some(chrono::Utc::now() + chrono::Duration::minutes(1));
+        app.guest_expires_at = Some(UtcDateTime::now() + time::Duration::minutes(1));
         assert_eq!(
             app.guest_claim_command(),
             Some(format!("hooklistener anon claim {route}"))
         );
-        app.guest_expires_at = Some(chrono::Utc::now());
+        app.guest_expires_at = Some(UtcDateTime::now());
         assert_eq!(app.guest_claim_command(), None);
     }
 
@@ -3466,7 +3467,7 @@ mod tests {
             path: "/webhook".to_string(),
             received_at: std::time::Instant::now(),
             status: Some(200),
-            captured_at: chrono::Utc::now(),
+            captured_at: UtcDateTime::now(),
             duration_ms: Some(0),
             error: None,
             headers: HashMap::new(),
@@ -3503,7 +3504,7 @@ mod tests {
             path: "/search".to_string(),
             received_at: std::time::Instant::now(),
             status: Some(200),
-            captured_at: chrono::Utc::now(),
+            captured_at: UtcDateTime::now(),
             duration_ms: Some(0),
             error: None,
             headers: HashMap::new(),

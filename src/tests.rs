@@ -19,9 +19,9 @@ use crate::render::*;
 use crate::tui::*;
 use crate::tunnel::TunnelEvent;
 use anyhow::anyhow;
-use chrono::{Duration as ChronoDuration, Utc};
 use clap::{CommandFactory, ValueEnum};
 use std::path::PathBuf;
+use time::UtcDateTime;
 use tokio::sync::watch;
 
 fn assert_no_emoji(output: &str) {
@@ -341,9 +341,9 @@ fn make_config(selected_org: Option<&str>) -> config::Config {
 fn refreshable_config() -> config::Config {
     config::Config {
         access_token: Some("old-token".into()),
-        token_expires_at: Some(Utc::now() + ChronoDuration::minutes(5)),
+        token_expires_at: Some(UtcDateTime::now() + time::Duration::minutes(5)),
         refresh_token: Some("refresh-token".into()),
-        refresh_token_expires_at: Some(Utc::now() + ChronoDuration::hours(1)),
+        refresh_token_expires_at: Some(UtcDateTime::now() + time::Duration::hours(1)),
         ..config::Config::default()
     }
 }
@@ -351,11 +351,11 @@ fn refreshable_config() -> config::Config {
 #[test]
 fn access_token_refresh_delay_applies_skew_and_clamps_expired_tokens() {
     let mut config = refreshable_config();
-    config.token_expires_at = Some(Utc::now() + ChronoDuration::seconds(90));
+    config.token_expires_at = Some(UtcDateTime::now() + time::Duration::seconds(90));
     let delay = access_token_refresh_delay(&config);
     assert!((29..=30).contains(&delay.as_secs()));
 
-    config.token_expires_at = Some(Utc::now() - ChronoDuration::seconds(1));
+    config.token_expires_at = Some(UtcDateTime::now() - time::Duration::seconds(1));
     assert_eq!(access_token_refresh_delay(&config), Duration::ZERO);
 }
 
@@ -386,7 +386,7 @@ async fn refresh_loop_cancels_hanging_request_when_receiver_is_closed() {
         std::future::pending::<()>().await;
     });
     let mut config = refreshable_config();
-    config.token_expires_at = Some(Utc::now() - ChronoDuration::seconds(1));
+    config.token_expires_at = Some(UtcDateTime::now() - time::Duration::seconds(1));
     let (tx, rx) = watch::channel("old-token".to_string());
     let refresh_loop = tokio::spawn(async move {
         refresh_access_token_loop_with(config, tx, &base_url).await;
@@ -465,7 +465,7 @@ async fn refresh_persists_before_returning_new_token() {
 #[tokio::test]
 async fn expired_refresh_token_does_not_call_server() {
     let mut config = refreshable_config();
-    config.refresh_token_expires_at = Some(Utc::now() - ChronoDuration::seconds(1));
+    config.refresh_token_expires_at = Some(UtcDateTime::now() - time::Duration::seconds(1));
     let err = refresh_access_token_from_config_with(&mut config, "http://unused", None)
         .await
         .unwrap_err();
@@ -533,11 +533,11 @@ async fn refresh_preserves_refresh_token_rotated_by_another_process() {
     let mut config = refreshable_config();
     config.save_to(&path).unwrap();
 
-    let rotated_expiry = Utc::now() + ChronoDuration::days(30);
+    let rotated_expiry = UtcDateTime::now() + time::Duration::days(30);
     let mut other_process = config::Config::load_from(&path).unwrap();
     other_process.set_tokens(
         "relogin-token".into(),
-        Utc::now() + ChronoDuration::hours(1),
+        UtcDateTime::now() + time::Duration::hours(1),
         Some("rotated-refresh".into()),
         Some(rotated_expiry),
     );
@@ -1455,9 +1455,7 @@ fn endpoint_wait_parses_repeatable_filters() {
 
 #[test]
 fn resolve_since_reads_durations_as_time_ago_and_passes_times_and_ids_through() {
-    let now = chrono::DateTime::parse_from_rfc3339("2026-09-30T12:00:00Z")
-        .unwrap()
-        .with_timezone(&chrono::Utc);
+    let now = crate::timestamps::parse("2026-09-30T12:00:00Z").unwrap();
 
     assert_eq!(
         resolve_since(None, now).unwrap(),
@@ -1478,6 +1476,24 @@ fn resolve_since_reads_durations_as_time_ago_and_passes_times_and_ids_through() 
 
     let request_id = "5f0c6e2a-1b2c-4d5e-8f90-123456789abc";
     assert_eq!(resolve_since(Some(request_id), now).unwrap(), request_id);
+}
+
+#[test]
+fn resolve_since_truncates_milliseconds_after_subtraction_across_midnight() {
+    let now = crate::timestamps::parse("2024-03-01T00:00:00.000999999Z").unwrap();
+    assert_eq!(
+        resolve_since(Some("1ms"), now).unwrap(),
+        "2024-02-29T23:59:59.999Z"
+    );
+}
+
+#[test]
+fn resolve_since_rejects_unrepresentable_durations_without_panicking() {
+    let now = crate::timestamps::parse("0000-01-01T00:00:00Z").unwrap();
+    for since in ["1ms", "18446744073709551615ms"] {
+        let error = resolve_since(Some(since), now).unwrap_err();
+        assert!(error.to_string().contains("too far back"));
+    }
 }
 
 #[test]
@@ -3543,7 +3559,7 @@ fn require_organization_uses_cli_value() {
 fn require_organization_errors_when_missing() {
     let mut config = make_config(None);
     config.access_token = Some("fixture".into());
-    config.token_expires_at = Some(Utc::now() + ChronoDuration::hours(1));
+    config.token_expires_at = Some(UtcDateTime::now() + time::Duration::hours(1));
     let err = require_organization(None, &config).unwrap_err();
     assert!(
         err.to_string().contains("No organization selected"),
@@ -3556,7 +3572,7 @@ fn require_organization_errors_when_missing() {
 async fn ensure_valid_token_returns_error_when_expired() {
     let mut config = make_config(Some("org-config"));
     config.access_token = Some("expired".into());
-    config.token_expires_at = Some(Utc::now() - ChronoDuration::hours(1));
+    config.token_expires_at = Some(UtcDateTime::now() - time::Duration::hours(1));
     let err = ensure_valid_token(&mut config).await.unwrap_err();
     assert!(
         err.to_string().contains("Session expired"),

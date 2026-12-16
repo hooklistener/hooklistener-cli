@@ -1,9 +1,9 @@
 //! Access-token validation, refresh, and organization selection for commands.
 
 use anyhow::{Result, anyhow};
-use chrono::{Duration as ChronoDuration, Utc};
 use std::io;
 use std::time::Duration;
+use time::UtcDateTime;
 use tokio::{sync::watch, time::sleep};
 use tracing::{error, warn};
 
@@ -155,16 +155,14 @@ pub async fn sleep_or_token_receiver_closed(
 }
 
 pub fn access_token_refresh_delay(config: &config::Config) -> Duration {
-    let Some(expires_at) = config.token_expires_at.as_ref() else {
-        return Duration::from_secs(0);
+    let Some(expires_at) = config.token_expires_at else {
+        return Duration::ZERO;
     };
 
-    let duration_until_refresh = expires_at.signed_duration_since(Utc::now())
-        - ChronoDuration::seconds(ACCESS_TOKEN_REFRESH_SKEW_SECONDS);
-
-    duration_until_refresh
-        .to_std()
-        .unwrap_or_else(|_| Duration::from_secs(0))
+    let remaining = expires_at
+        - UtcDateTime::now()
+        - time::Duration::seconds(ACCESS_TOKEN_REFRESH_SKEW_SECONDS);
+    Duration::try_from(remaining).unwrap_or_default()
 }
 
 pub async fn ensure_valid_token(config: &mut config::Config) -> Result<String> {
@@ -270,9 +268,9 @@ pub async fn refresh_access_token_from_config_with(
 pub fn save_login_tokens(
     loaded: &config::Config,
     access_token: String,
-    access_expires_at: chrono::DateTime<Utc>,
+    access_expires_at: UtcDateTime,
     refresh_token: Option<String>,
-    refresh_expires_at: Option<chrono::DateTime<Utc>>,
+    refresh_expires_at: Option<UtcDateTime>,
     save_path: Option<&std::path::Path>,
 ) -> Result<()> {
     let mut updated = match load_saved_config(save_path) {
@@ -325,7 +323,7 @@ pub fn in_memory_config_copy(config: &config::Config) -> config::Config {
 
 /// Converts a server-supplied token lifetime into an absolute expiry, failing
 /// cleanly instead of panicking on absurd values.
-pub fn token_expiry_from_now(seconds: u64) -> Result<chrono::DateTime<Utc>> {
+pub fn token_expiry_from_now(seconds: u64) -> Result<UtcDateTime> {
     auth::expiry_from_now(seconds)
         .map_err(|err| anyhow!("Authorization server returned an invalid token lifetime ({err})"))
 }

@@ -1,9 +1,9 @@
 use crate::api::strip_request_url;
 use anyhow::{Context, Result, anyhow};
-use chrono::{DateTime, Duration, Utc};
 use reqwest::redirect::Policy;
 use serde::Deserialize;
 use std::time::Duration as StdDuration;
+use time::{Duration, UtcDateTime};
 use tokio::time::Instant;
 
 const DEFAULT_POLL_INTERVAL: StdDuration = StdDuration::from_secs(5);
@@ -15,7 +15,7 @@ const MAX_AUTH_RESPONSE_BYTES: usize = 16 * 1024;
 const MAX_ERROR_DETAIL_CHARS: usize = 240;
 /// Longest server-supplied `expires_in` (in seconds) the CLI accepts: ten years.
 /// Anything beyond that is treated as a malformed response rather than a real
-/// expiry, which also keeps the chrono arithmetic far away from overflow.
+/// expiry.
 pub(crate) const MAX_EXPIRY_SECONDS: u64 = 10 * 365 * 24 * 60 * 60;
 
 #[derive(Debug, Deserialize)]
@@ -49,7 +49,7 @@ pub struct DeviceCodeFlow {
     base_url: String,
     device_code: Option<String>,
     user_code: Option<String>,
-    expires_at: Option<DateTime<Utc>>,
+    expires_at: Option<UtcDateTime>,
     poll_interval: StdDuration,
     next_poll_at: Option<Instant>,
 }
@@ -276,22 +276,16 @@ impl DeviceCodeFlow {
         })
     }
 
-    pub fn time_remaining(&self) -> Option<Duration> {
-        self.expires_at.map(|expires| {
-            let remaining = expires - Utc::now();
-            if remaining > Duration::zero() {
-                remaining
-            } else {
-                Duration::zero()
-            }
-        })
+    pub fn time_remaining(&self) -> Option<StdDuration> {
+        self.expires_at
+            .map(|expires| StdDuration::try_from(expires - UtcDateTime::now()).unwrap_or_default())
     }
 }
 
 /// Converts a server-supplied `expires_in` (seconds from now) into an absolute
 /// expiry without any panicking arithmetic. Values above
 /// [`MAX_EXPIRY_SECONDS`] are rejected as malformed.
-pub(crate) fn expiry_from_now(seconds: u64) -> Result<DateTime<Utc>> {
+pub(crate) fn expiry_from_now(seconds: u64) -> Result<UtcDateTime> {
     if seconds > MAX_EXPIRY_SECONDS {
         return Err(anyhow!(
             "Authorization server returned an unreasonable expiry of {seconds} seconds"
@@ -299,8 +293,7 @@ pub(crate) fn expiry_from_now(seconds: u64) -> Result<DateTime<Utc>> {
     }
     i64::try_from(seconds)
         .ok()
-        .and_then(Duration::try_seconds)
-        .and_then(|lifetime| Utc::now().checked_add_signed(lifetime))
+        .and_then(|seconds| UtcDateTime::now().checked_add(Duration::seconds(seconds)))
         .ok_or_else(|| anyhow!("Authorization server returned an unrepresentable expiry"))
 }
 
@@ -687,17 +680,17 @@ mod tests {
     #[test]
     fn test_time_remaining_future() {
         let mut flow = DeviceCodeFlow::new("http://localhost".to_string()).unwrap();
-        flow.expires_at = Some(Utc::now() + Duration::minutes(5));
+        flow.expires_at = Some(UtcDateTime::now() + Duration::minutes(5));
         let remaining = flow.time_remaining().unwrap();
-        assert!(remaining > Duration::zero());
+        assert!(remaining > StdDuration::ZERO);
     }
 
     #[test]
     fn test_time_remaining_past() {
         let mut flow = DeviceCodeFlow::new("http://localhost".to_string()).unwrap();
-        flow.expires_at = Some(Utc::now() - Duration::minutes(5));
+        flow.expires_at = Some(UtcDateTime::now() - Duration::minutes(5));
         let remaining = flow.time_remaining().unwrap();
-        assert_eq!(remaining, Duration::zero());
+        assert_eq!(remaining, StdDuration::ZERO);
     }
 
     #[test]
@@ -708,14 +701,14 @@ mod tests {
 
     #[test]
     fn expiry_from_now_accepts_normal_and_zero_lifetimes() {
-        let before = Utc::now();
+        let before = UtcDateTime::now();
         let expires_at = expiry_from_now(3600).unwrap();
         assert!(expires_at >= before + Duration::seconds(3600));
-        assert!(expires_at <= Utc::now() + Duration::seconds(3600));
+        assert!(expires_at <= UtcDateTime::now() + Duration::seconds(3600));
 
         let immediate = expiry_from_now(0).unwrap();
         assert!(immediate >= before);
-        assert!(immediate <= Utc::now());
+        assert!(immediate <= UtcDateTime::now());
     }
 
     #[test]
@@ -754,10 +747,7 @@ mod audit_findings {
         assert!(formatted.is_some());
     }
 
-    /// Regression test for finding 7: `expires_in` used to be cast with
-    /// `as i64` and fed to `chrono::Duration::seconds`, which panics past
-    /// i64::MAX / 1000, and the following `Utc::now() + duration` panicked on
-    /// overflow as well. Absurd values must now yield a clean error.
+    /// A malformed server lifetime must fail before any narrowing conversion or date arithmetic.
     #[tokio::test]
     async fn initiate_device_flow_rejects_absurd_expires_in_without_panicking() {
         let mut server = mockito::Server::new_async().await;

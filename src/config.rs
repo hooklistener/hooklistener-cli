@@ -1,9 +1,9 @@
 use anyhow::Result;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use time::UtcDateTime;
 
 #[cfg(unix)]
 use std::fs::File;
@@ -13,14 +13,15 @@ use std::io::Read;
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Config {
     pub access_token: Option<String>,
-    pub token_expires_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "crate::timestamps::optional")]
+    pub token_expires_at: Option<UtcDateTime>,
     #[serde(default)]
     pub refresh_token: Option<String>,
-    #[serde(default)]
-    pub refresh_token_expires_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "crate::timestamps::optional")]
+    pub refresh_token_expires_at: Option<UtcDateTime>,
     pub selected_organization_id: Option<String>,
-    #[serde(default)]
-    pub last_update_check: Option<DateTime<Utc>>,
+    #[serde(default, with = "crate::timestamps::optional")]
+    pub last_update_check: Option<UtcDateTime>,
     #[serde(default)]
     pub latest_known_version: Option<String>,
 }
@@ -141,9 +142,9 @@ impl Config {
     pub fn set_tokens(
         &mut self,
         access_token: String,
-        expires_at: DateTime<Utc>,
+        expires_at: UtcDateTime,
         refresh_token: Option<String>,
-        refresh_expires_at: Option<DateTime<Utc>>,
+        refresh_expires_at: Option<UtcDateTime>,
     ) {
         self.access_token = Some(access_token);
         self.token_expires_at = Some(expires_at);
@@ -153,7 +154,7 @@ impl Config {
 
     pub fn is_token_valid(&self) -> bool {
         if let (Some(_), Some(expires_at)) = (&self.access_token, &self.token_expires_at) {
-            Utc::now() < *expires_at
+            UtcDateTime::now() < *expires_at
         } else {
             false
         }
@@ -161,7 +162,7 @@ impl Config {
 
     pub fn is_refresh_token_valid(&self) -> bool {
         if let (Some(_), Some(expires_at)) = (&self.refresh_token, &self.refresh_token_expires_at) {
-            Utc::now() < *expires_at
+            UtcDateTime::now() < *expires_at
         } else {
             false
         }
@@ -401,7 +402,6 @@ fn replace_file_windows(temp_path: &Path, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
     use std::sync::{
         Arc, Barrier,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -409,9 +409,46 @@ mod tests {
     };
     use std::thread;
     use tempfile::TempDir;
+    use time::Duration;
 
     fn config_path_in(dir: &TempDir) -> PathBuf {
         dir.path().join("config.json")
+    }
+
+    #[test]
+    fn saved_timestamps_round_trip_in_utc_without_losing_precision() {
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "token_expires_at": "2026-01-01T01:00:00.120+02:00",
+            "refresh_token_expires_at": "2026-02-01T12:34:56.123450Z",
+            "last_update_check": "2026-01-01T00:00:00.123456789-03:30"
+        }))
+        .unwrap();
+        let saved = serde_json::to_value(config).unwrap();
+        assert_eq!(saved["token_expires_at"], "2025-12-31T23:00:00.120Z");
+        assert_eq!(
+            saved["refresh_token_expires_at"],
+            "2026-02-01T12:34:56.123450Z"
+        );
+        assert_eq!(saved["last_update_check"], "2026-01-01T03:30:00.123456789Z");
+    }
+
+    #[test]
+    fn saved_timestamps_can_be_missing_or_null() {
+        for input in [
+            r#"{}"#,
+            r#"{"token_expires_at":null,"refresh_token_expires_at":null,"last_update_check":null}"#,
+        ] {
+            let config: Config = serde_json::from_str(input).unwrap();
+            assert!(config.token_expires_at.is_none());
+            assert!(config.refresh_token_expires_at.is_none());
+            assert!(config.last_update_check.is_none());
+        }
+    }
+
+    #[test]
+    fn malformed_token_expiry_is_a_config_error() {
+        let input = r#"{"access_token":"saved","token_expires_at":"invalid"}"#;
+        assert!(serde_json::from_str::<Config>(input).is_err());
     }
 
     #[test]
@@ -433,7 +470,7 @@ mod tests {
     fn test_expired_token_is_invalid() {
         let config = Config {
             access_token: Some("tok".to_string()),
-            token_expires_at: Some(Utc::now() - Duration::hours(1)),
+            token_expires_at: Some(UtcDateTime::now() - Duration::hours(1)),
             ..Config::default()
         };
         assert!(!config.is_token_valid());
@@ -443,7 +480,7 @@ mod tests {
     fn test_valid_token() {
         let config = Config {
             access_token: Some("tok".to_string()),
-            token_expires_at: Some(Utc::now() + Duration::hours(1)),
+            token_expires_at: Some(UtcDateTime::now() + Duration::hours(1)),
             ..Config::default()
         };
         assert!(config.is_token_valid());
@@ -452,8 +489,8 @@ mod tests {
     #[test]
     fn test_set_tokens() {
         let mut config = Config::default();
-        let expires = Utc::now() + Duration::hours(1);
-        let refresh_expires = Utc::now() + Duration::days(30);
+        let expires = UtcDateTime::now() + Duration::hours(1);
+        let refresh_expires = UtcDateTime::now() + Duration::days(30);
         config.set_tokens(
             "my_token".to_string(),
             expires,
@@ -470,9 +507,9 @@ mod tests {
     fn test_clear_token_preserves_org() {
         let mut config = Config {
             access_token: Some("tok".to_string()),
-            token_expires_at: Some(Utc::now()),
+            token_expires_at: Some(UtcDateTime::now()),
             refresh_token: Some("ref".to_string()),
-            refresh_token_expires_at: Some(Utc::now()),
+            refresh_token_expires_at: Some(UtcDateTime::now()),
             selected_organization_id: Some("org-1".to_string()),
             ..Config::default()
         };
@@ -488,7 +525,7 @@ mod tests {
     fn test_clear_all() {
         let mut config = Config {
             access_token: Some("tok".to_string()),
-            token_expires_at: Some(Utc::now()),
+            token_expires_at: Some(UtcDateTime::now()),
             selected_organization_id: Some("org-1".to_string()),
             ..Config::default()
         };
@@ -510,7 +547,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = config_path_in(&dir);
 
-        let expires = Utc::now() + Duration::hours(24);
+        let expires = UtcDateTime::now() + Duration::hours(24);
         let config = Config {
             access_token: Some("roundtrip_token".to_string()),
             token_expires_at: Some(expires),
@@ -542,7 +579,7 @@ mod tests {
 
         let config = Config {
             access_token: Some("replacement_token".to_string()),
-            token_expires_at: Some(Utc::now() + Duration::hours(1)),
+            token_expires_at: Some(UtcDateTime::now() + Duration::hours(1)),
             ..Config::default()
         };
         config.save_to(&path).unwrap();

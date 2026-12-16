@@ -1,5 +1,6 @@
 use super::*;
 use crate::text::middle;
+use crate::timestamps;
 use std::collections::HashMap;
 
 pub(super) fn path_label(path: &str, query: &str, width: usize) -> String {
@@ -180,9 +181,9 @@ impl Columns {
                 let code = delivery.and_then(|d| d.status);
                 let (status, style) = outcome(code, delivery.is_some() && code.is_none());
                 let time = (self.code > 2).then(|| {
-                    chrono::DateTime::parse_from_rfc3339(&r.created_at)
-                        .map(|t| t.to_utc().format("%H:%M:%S").to_string())
-                        .unwrap_or_else(|_| "--:--:--".into())
+                    timestamps::parse(&r.created_at)
+                        .map(timestamps::clock)
+                        .unwrap_or_else(|| "--:--:--".into())
                 });
                 let source = self.source.map(|_| {
                     if r.remote_addr == "Tunnel" {
@@ -204,7 +205,7 @@ impl Columns {
                 )
             } else {
                 let r = &app.tunnel_requests[index];
-                let time = (self.code > 2).then(|| r.captured_at.format("%H:%M:%S").to_string());
+                let time = (self.code > 2).then(|| timestamps::clock(r.captured_at));
                 let (status, style) = outcome(r.status, r.error.is_some());
                 (
                     time,

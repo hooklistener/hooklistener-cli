@@ -366,7 +366,7 @@ pub(crate) fn apply_event(app: &mut App, event: TunnelEvent) {
                 path,
                 received_at: Instant::now(),
                 status: None,
-                captured_at: chrono::Utc::now(),
+                captured_at: time::UtcDateTime::now(),
                 duration_ms: None,
                 error: None,
                 headers,

@@ -591,11 +591,11 @@ fn draw_error(frame: &mut Frame, app: &App, error_msg: &str, hint: Option<&str>,
 mod tests {
     use super::*;
     use crate::config::Config;
-    use chrono::{Duration as ChronoDuration, Utc};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
+    use time::UtcDateTime;
 
     fn render_app_to_buffer(app: &App, width: u16, height: u16) -> Buffer {
         let backend = TestBackend::new(width, height);
@@ -790,7 +790,7 @@ mod tests {
     fn valid_test_config() -> Config {
         Config {
             access_token: Some("test-token".to_string()),
-            token_expires_at: Some(Utc::now() + ChronoDuration::hours(1)),
+            token_expires_at: Some(UtcDateTime::now() + time::Duration::hours(1)),
             ..Config::default()
         }
     }
@@ -812,7 +812,7 @@ mod tests {
             path: "/test".to_string(),
             received_at,
             status,
-            captured_at: chrono::DateTime::from_timestamp(1735689600, 0).unwrap(),
+            captured_at: UtcDateTime::from_unix_timestamp(1735689600).unwrap(),
             duration_ms,
             error: error.map(str::to_string),
             headers: HashMap::new(),
@@ -856,6 +856,18 @@ mod tests {
                     .to_string(),
             ),
         }
+    }
+
+    #[test]
+    fn listening_history_renders_utc_and_handles_invalid_timestamps() {
+        let mut app = App::with_config(valid_test_config());
+        app.state = AppState::Listening;
+        let mut request = make_detail_request();
+        request.created_at = "2026-01-01T01:04:05.987654321+02:30".into();
+        app.listening_requests.push_back(request);
+        assert!(render_app_to_text(&app, 120, 24).contains("22:34:05"));
+        app.listening_requests[0].created_at = "invalid".into();
+        assert!(render_app_to_text(&app, 120, 24).contains("--:--:--"));
     }
 
     fn listening_request_fixture(
@@ -1002,7 +1014,7 @@ mod tests {
             let id = format!("req-{:04}", i + 1);
             let mut r =
                 tunnel_request_fixture(&id, method, path, Some(status), Some(ms), "192.0.2.15");
-            r.captured_at = chrono::DateTime::from_timestamp(1735689600 + i as i64 * 4, 0).unwrap();
+            r.captured_at = UtcDateTime::from_unix_timestamp(1735689600 + i as i64 * 4).unwrap();
             if status == 503 {
                 r.response_headers = Some(HashMap::from([
                     ("content-type".into(), "application/json".into()),
@@ -1947,7 +1959,7 @@ mod tests {
             path: "/search".to_string(),
             received_at: std::time::Instant::now(),
             status: None,
-            captured_at: chrono::Utc::now(),
+            captured_at: UtcDateTime::now(),
             duration_ms: None,
             error: None,
             headers: HashMap::new(),

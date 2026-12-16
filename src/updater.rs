@@ -1,9 +1,9 @@
 use anyhow::Result;
-use chrono::Utc;
 use crossterm::style::Stylize;
 use serde::Deserialize;
 use std::fmt;
 use std::time::Duration;
+use time::UtcDateTime;
 use tokio::task::JoinHandle;
 
 use crate::config::Config;
@@ -108,8 +108,8 @@ fn is_newer(remote: &str, current: &str) -> bool {
 pub fn spawn_version_check(config: &Config) -> Option<JoinHandle<Option<String>>> {
     // If we checked recently, use cached result
     if let Some(last_check) = config.last_update_check {
-        let elapsed = Utc::now().signed_duration_since(last_check);
-        if elapsed.num_hours() < CHECK_INTERVAL_HOURS {
+        let elapsed = UtcDateTime::now() - last_check;
+        if elapsed.whole_hours() < CHECK_INTERVAL_HOURS {
             // Return cached version if it's newer
             if let Some(ref cached) = config.latest_known_version
                 && is_newer(cached, CURRENT_VERSION)
@@ -329,7 +329,7 @@ async fn prepare_binary_update() -> Result<Option<PreparedBinaryUpdate>, UpdateE
 /// Persist the version check result to config. Silently ignores save errors.
 pub fn persist_check_result(latest_version: Option<&str>) {
     if let Ok(mut config) = Config::load() {
-        config.last_update_check = Some(Utc::now());
+        config.last_update_check = Some(UtcDateTime::now());
         config.latest_known_version = latest_version.map(String::from);
         let _ = config.save();
     }
@@ -660,7 +660,7 @@ mod tests {
     #[tokio::test]
     async fn recent_newer_cached_version_is_returned_without_network_check() {
         let config = Config {
-            last_update_check: Some(Utc::now()),
+            last_update_check: Some(UtcDateTime::now()),
             latest_known_version: Some("999.0.0".to_string()),
             ..Config::default()
         };
@@ -673,7 +673,7 @@ mod tests {
     #[test]
     fn recent_non_newer_cached_version_skips_check() {
         let config = Config {
-            last_update_check: Some(Utc::now()),
+            last_update_check: Some(UtcDateTime::now()),
             latest_known_version: Some(CURRENT_VERSION.to_string()),
             ..Config::default()
         };

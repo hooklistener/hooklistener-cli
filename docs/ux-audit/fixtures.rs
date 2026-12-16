@@ -129,7 +129,7 @@ mod ux_audit {
                 tunnel_request_fixture(&rid, method, &path, status, status.map(|_| ms), source);
             r.received_at = Instant::now() - Duration::from_secs(60 + i as u64);
             r.duration_ms = status.map(|_| ms);
-            r.captured_at = Utc::now() - ChronoDuration::seconds(60 + i as i64);
+            r.captured_at = UtcDateTime::now() - time::Duration::seconds(60 + i as i64);
             if worst && i == 3 {
                 r.error = Some("Connection refused by local handler".into());
                 r.duration_ms = None;
@@ -202,7 +202,7 @@ mod ux_audit {
                     ][i % 3]
                         .into()
                 } else {
-                    (Utc::now() - ChronoDuration::minutes(12)).to_rfc3339()
+                    crate::timestamps::rfc3339(UtcDateTime::now() - time::Duration::minutes(12))
                 };
                 a.push_listening_request(l);
                 a.listening_activity.get_mut(&rid).unwrap().received_at = r.received_at;
@@ -288,7 +288,7 @@ mod ux_audit {
                     Some(Instant::now() - Duration::from_secs(if worst { 900 } else { 300 }));
                 a.guest_route_id = Some(uuid::Uuid::parse_str(UUID).unwrap());
                 a.guest_expires_at =
-                    Some(Utc::now() + ChronoDuration::seconds(if worst { 0 } else { 600 }));
+                    Some(UtcDateTime::now() + time::Duration::seconds(if worst { 0 } else { 600 }));
                 a.config.access_token = None;
                 save("Guest", &a);
                 a.tunnel_connected_at = previous;
