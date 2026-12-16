@@ -3,25 +3,26 @@ source: src/ui.rs
 expression: snapshot
 ---
 
- ┌ HTTP Tunnel ───────────────────────────────────────────────────────────────┐
- │ hooklistener  ● connected  static  uptime 2m 5s                            │
- │ https://plant-07.hook.events  →  localhost:8080                            │
- └────────────────────────────────────────────────────────────────────────────┘
-  Statistics ──────────────────────────────────────────────────────────────────
-  Requests 5  2xx 2  4xx 1  5xx 1  Err 0  Follow Paused  View All  Avg 467ms
+  hooklistener  /  tunnel  static                        ● connected  00:02:05
+  https://plant-07.hook.events → http://localhost:8080
 
-  Live Requests (5) | Enter expand | D details ────────────────────────────────
-   ID       Age   Method  Path               Status  Duration   From
-
-   req-pe   now   PATCH   /replay/pending    200     --         192.0.2.77
-   req-50   now   POST    /webhooks/billing/ 502     1420ms     203.0.113.91
-   req-40   now   GET     /webhooks/users/mi 404     88ms       203.0.113.24
- ▸ req-20   now   PUT     /deployments/prod  202     318ms      198.51.100.11
-   req-20   now   POST    /webhooks/orders   200     42ms       198.51.100.10
+    UTC       Status  Method  Path                               ms  ID
+    00:00:00  200     PATCH   /replay/pending                     ·  req-…lay
+    00:00:00  502     POST    /webhooks/billing/invoice        1420  req-…ing
+    00:00:00  404     GET     /webhooks/users/missing            88  req-…ser
+  ▸ 00:00:00  202     PUT     /deployments/prod                 318  req-…ild
+    00:00:00  200     POST    /webhooks/orders                   42  req-…ers
 
 
 
 
 
- [WARN] UPDATE AVAILABLE   1.14.1 → 9.9.9   Run `hooklistener update`
- Tunnel (5)  ↑↓ | Enter Expand | A Menu | / Filter | Q Quit      API connected
+
+
+
+
+
+  Source  198.51.100.11                                             Avg 467 ms
+  Total 5  2xx 2  3xx 0  4xx 1  5xx 1  Net errors 0      4 / 5   Follow Paused
+  [WARN] UPDATE AVAILABLE   1.15.0 → 9.9.9   Run `hooklistener update`
+  ↑↓ Move  Enter Expand  D details  A Menu  / Filter  ? Help  Q Quit

@@ -648,7 +648,7 @@ async fn execute_with_client(
                                 safe(&member.case.name),
                             ]);
                         }
-                        println!("{table}");
+                        outln!("{table}");
                     },
                 )?;
             }
@@ -669,7 +669,7 @@ async fn execute_with_client(
                     json_output,
                     || {
                         if history.data.is_empty() {
-                            println!("No case runs found.");
+                            outln!("No case runs found.");
                             return;
                         }
                         let mut table =
@@ -687,7 +687,7 @@ async fn execute_with_client(
                                 run.not_configured_count.to_string(),
                             ]);
                         }
-                        println!("{table}");
+                        outln!("{table}");
                         crate::render::print_pagination(&history.pagination);
                     },
                 )?;
@@ -750,7 +750,7 @@ fn print_preview(preview: &Value, json_output: bool) -> Result<()> {
                 .or(preview["target"]["type"].as_str())
                 .unwrap_or("-"),
         );
-        println!("No delivery queued. Preview does not reserve a target or prove delivery.");
+        outln!("No delivery queued. Preview does not reserve a target or prove delivery.");
     })
 }
 
@@ -800,12 +800,12 @@ fn print_case(case: &SavedCase) {
         field("NOTES", notes);
     }
     field("ASSERTIONS", &case.assertion_config.to_string());
-    println!("Use --json for request overrides and full case metadata.");
+    outln!("Use --json for request overrides and full case metadata.");
 }
 
 fn print_cases(cases: &[SavedCase]) {
     if cases.is_empty() {
-        println!("No saved cases. Use hooklistener cases save <endpoint-id> <request-id>.");
+        outln!("No saved cases. Use hooklistener cases save <endpoint-id> <request-id>.");
         return;
     }
     let mut table = crate::render::new_table(&["Case ID", "Name", "Method", "Path"]);
@@ -817,7 +817,7 @@ fn print_cases(cases: &[SavedCase]) {
             safe(case.path.as_deref().unwrap_or("-")),
         ]);
     }
-    println!("{table}");
+    outln!("{table}");
 }
 
 pub struct CaseRunInput {
@@ -959,7 +959,7 @@ pub fn print_case_run_result(result: &api::CaseRunResult) {
     };
 
     print_status(status, "CASE RUN");
-    println!();
+    outln!();
     if let Some(run_id) = result.case_suite_run_id.as_deref().or(result.id.as_deref()) {
         print_field(
             "RUN ID",
@@ -1056,7 +1056,7 @@ pub fn print_case_run_result(result: &api::CaseRunResult) {
         .collect::<Vec<_>>();
 
     if !problem_forwards.is_empty() {
-        println!();
+        outln!();
         print_section("Failed Forwards");
         let mut table = new_table(&[
             "ID",
@@ -1093,11 +1093,11 @@ pub fn print_case_run_result(result: &api::CaseRunResult) {
                 sanitize_terminal_display(error),
             ]);
         }
-        println!("{table}");
+        outln!("{table}");
     }
 
     if !result.failures.is_empty() {
-        println!();
+        outln!();
         print_section("Queue Failures");
         let mut table = new_table(&["Case", "Reason"]);
         for failure in &result.failures {
@@ -1106,7 +1106,7 @@ pub fn print_case_run_result(result: &api::CaseRunResult) {
                 sanitize_terminal_display(case_run_failure_reason(failure)),
             ]);
         }
-        println!("{table}");
+        outln!("{table}");
     }
 }
 
@@ -1115,7 +1115,7 @@ mod tests;
 
 fn print_suites(suites: &[CaseSuite]) {
     if suites.is_empty() {
-        println!("No named suites. Create a suite in Hooklistener or through MCP.");
+        outln!("No named suites. Create a suite in Hooklistener or through MCP.");
         return;
     }
     let mut table = crate::render::new_table(&["Suite ID", "Name", "Cases"]);
@@ -1126,5 +1126,5 @@ fn print_suites(suites: &[CaseSuite]) {
             suite.case_count.to_string(),
         ]);
     }
-    println!("{table}");
+    outln!("{table}");
 }

@@ -56,7 +56,7 @@ pub enum AnonAction {
         #[arg(long, value_name = "VIEWER_TOKEN")]
         token: String,
     },
-    /// Expose a local HTTP server without signing in
+    /// Expose a local HTTP server without signing in. --json streams JSON Lines
     Tunnel {
         #[command(flatten)]
         local: LocalTargetArgs,
@@ -102,7 +102,7 @@ pub async fn execute(
                 print_json(&endpoint)?;
             } else {
                 print_status(OutputStatus::Ok, "ANONYMOUS ENDPOINT CREATED");
-                println!();
+                outln!();
                 print_field(
                     "ID",
                     sanitize_terminal(&endpoint.id, TerminalTextLayout::Inline),
@@ -116,7 +116,7 @@ pub async fn execute(
                     "EXPIRES AT",
                     sanitize_terminal(&endpoint.expires_at, TerminalTextLayout::Inline).dim(),
                 );
-                println!();
+                outln!();
                 print_field(
                     "VIEWER TOKEN",
                     sanitize_terminal(&endpoint.viewer_token, TerminalTextLayout::Inline).yellow(),
@@ -229,7 +229,7 @@ pub async fn execute(
                 }))?;
             } else {
                 print_status(OutputStatus::Ok, "ANONYMOUS ROUTE CLAIMED");
-                println!();
+                outln!();
                 print_field(
                     "ROUTE",
                     sanitize_terminal(&claimed.id, TerminalTextLayout::Inline),
@@ -328,7 +328,7 @@ pub fn print_anon_events(response: &api::AnonEventsResponse) {
                 .into_owned(),
             ]);
         }
-        println!("{table}");
+        outln!("{table}");
     }
     print_pagination(&response.pagination);
 }
@@ -359,9 +359,9 @@ pub fn print_anon_event_detail(event: &api::AnonEvent) {
         );
     }
 
-    println!();
+    outln!();
     print_key_value_map("Headers:", &event.headers, ": ");
 
-    println!();
+    outln!();
     print_body_section("Body:", event.body.as_deref());
 }

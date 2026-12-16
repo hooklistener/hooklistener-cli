@@ -1,6 +1,5 @@
 ---
 source: src/ui.rs
-assertion_line: 3340
 expression: snapshot
 ---
 
@@ -8,7 +7,7 @@ expression: snapshot
  │                    Tunnel connection failed: upstream returned 503                   │
  │                                                                                      │
  │                HINT    Check the local service, then press r to retry                │
- │                                                                                      │
+ │                         Target  http://localhost:3000/webhook                        │
  │                                                                                      │
  │                                                                                      │
  │                                                                                      │
@@ -19,4 +18,4 @@ expression: snapshot
  ────────────────────────────────────────────────────────────────────────────────────────
                              r: Retry | b/Esc: Back | q: Quit
 
- Error  R Retry | B/Esc Back | Q Quit                                      API connected
+ R Retry | B/Esc Back | Q Quit                                                  Signed in

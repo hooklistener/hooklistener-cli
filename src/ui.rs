@@ -1,57 +1,140 @@
-use crate::app::{
-    App, AppState, DetailSearchTarget, FeedbackKind, TRUNCATED_BODY_MARKER, TunnelRequest,
-    detail_label_width, detail_match_indices, detail_value_width, sorted_headers,
-};
+mod controls;
+use controls::*;
+mod history;
+mod inspector;
+mod live;
+use crate::app::{App, AppState, FeedbackKind, TunnelRequest};
+use crate::models::{header_value, tunnel_request_source};
 use crate::syntax::JsonHighlighter;
+use crate::text::{input, middle};
 use crate::theme as colors;
 use ratatui::{
     prelude::*,
-    widgets::{
-        Block, Borders, Cell, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState,
-        Table, TableState, Tabs, Wrap,
-    },
+    widgets::{Block, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap},
 };
+use unicode_width::UnicodeWidthStr;
+
+const PLAIN: Style = Style::new();
+const BOLD: Style = PLAIN.add_modifier(Modifier::BOLD);
+const DIM: Style = PLAIN.add_modifier(Modifier::DIM);
+const ACCENT: Style = BOLD.fg(colors::ACCENT);
+const ALERT: Style = BOLD.fg(colors::ERROR);
+const LINK: Style = PLAIN.fg(colors::INFO);
+
+fn row(area: Rect, index: u16) -> Rect {
+    Rect::new(
+        area.x,
+        area.y.saturating_add(index),
+        area.width,
+        u16::from(index < area.height),
+    )
+}
+
+fn put(frame: &mut Frame, line: Rect, offset: usize, text: &str, style: Style) {
+    let width = usize::from(line.width);
+    if line.height > 0 && offset < width {
+        frame
+            .buffer_mut()
+            .set_stringn(line.x + offset as u16, line.y, text, width - offset, style);
+    }
+}
+
+fn put_right(frame: &mut Frame, line: Rect, text: &str, style: Style) {
+    put(
+        frame,
+        line,
+        usize::from(line.width).saturating_sub(text.width()),
+        text,
+        style,
+    );
+}
+
+pub fn too_small(width: u16, height: u16) -> bool {
+    width < 40 || height < 12
+}
 
 pub fn draw(frame: &mut Frame, app: &App) {
+    app.logo_visible.set(false);
+    let area = frame.area();
+    if too_small(area.width, area.height) {
+        let context = match app.state {
+            AppState::Tunneling => format!("Tunnel ({})", app.tunnel_requests.len()),
+            AppState::Listening => format!("Listen ({})", app.listening_requests.len()),
+            _ => "hooklistener".into(),
+        };
+        let text = if area.width < 16 {
+            "40×12".to_owned()
+        } else {
+            format!("Resize to 40×12\nCtrl+C Quit\n{context}")
+        };
+        frame.render_widget(Paragraph::new(text).alignment(Alignment::Center), area);
+        return;
+    }
     let footer_height = if app.available_update.is_some() { 2 } else { 1 };
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .margin(1)
-        .constraints([
-            Constraint::Min(0),                // Main content
-            Constraint::Length(footer_height), // Update notice and status bar
-        ])
-        .split(frame.area());
+    let live = matches!(app.state, AppState::Tunneling | AppState::Listening);
+    let margin = if live && area.width >= 60 { 2 } else { 1 };
+    let top = if live && (area.width < 60 || area.height < 16) {
+        0
+    } else {
+        1
+    };
+    let main = Rect::new(
+        margin,
+        top,
+        area.width - margin * 2,
+        area.height - top - footer_height - u16::from(!live),
+    );
+    let footer = Rect::new(margin, main.bottom(), main.width, footer_height);
 
     // Draw main content
     match &app.state {
-        AppState::ShowRequestDetail => draw_request_detail(frame, app, chunks[0]),
-        AppState::InputForwardUrl => draw_forward_url_input(frame, app, chunks[0]),
-        AppState::ForwardingRequest => draw_forwarding(frame, app, chunks[0]),
-        AppState::ForwardResult => draw_forward_result(frame, app, chunks[0]),
-        AppState::Listening => draw_listening(frame, app, chunks[0]),
-        AppState::Tunneling => {
-            draw_tunneling(frame, app, chunks[0]);
+        AppState::ShowRequestDetail => draw_request_detail(frame, app, main),
+        AppState::InputForwardUrl => draw_forward_url_input(frame, app, main),
+        AppState::ForwardingRequest => draw_forwarding(frame, app, main),
+        AppState::ForwardResult => draw_document(frame, app, main),
+        AppState::Listening | AppState::Tunneling => {
             if app.tunnel_actions_open {
-                draw_tunnel_actions(frame, app, chunks[0]);
+                let height = if main.height >= 20 && main.width >= 72 {
+                    11
+                } else {
+                    main.height
+                };
+                let start = main.height - height;
+                if start > 0 {
+                    live::draw(
+                        frame,
+                        app,
+                        Rect {
+                            height: start,
+                            ..main
+                        },
+                    );
+                }
+                draw_tunnel_actions(
+                    frame,
+                    app,
+                    Rect {
+                        y: main.y + start,
+                        height,
+                        ..main
+                    },
+                );
+            } else {
+                live::draw(frame, app, main);
             }
         }
-        AppState::ExportMenu => draw_export_menu(frame, app, chunks[0]),
-        AppState::Error { message, hint } => {
-            draw_error(frame, app, message, hint.as_deref(), chunks[0])
-        }
+        AppState::ExportMenu => draw_export_menu(frame, app, main),
+        AppState::Error { message, hint } => draw_error(frame, app, message, hint.as_deref(), main),
     }
 
-    if app.available_update.is_some() && chunks[1].height >= 2 {
-        let footer = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Length(1)])
-            .split(chunks[1]);
-        draw_update_warning(frame, app, footer[0]);
-        draw_status_bar(frame, app, footer[1]);
-    } else {
-        draw_status_bar(frame, app, chunks[1]);
+    if app.help_open {
+        draw_help(frame, app, main);
     }
+
+    if app.available_update.is_some() {
+        draw_update_warning(frame, app, row(footer, 0));
+    }
+    draw_status_bar(frame, app, row(footer, footer_height - 1));
 
     if app.monochrome {
         for cell in &mut frame.buffer_mut().content {
@@ -90,6 +173,15 @@ fn draw_update_warning(frame: &mut Frame, app: &App, area: Rect) {
         env!("CARGO_PKG_VERSION"),
         new_version
     );
+    let width = usize::from(area.width);
+    let text = if text.width() <= width {
+        text
+    } else {
+        format!(
+            "Update {} · hooklistener update",
+            middle(new_version, width.saturating_sub(28))
+        )
+    };
     let warning = Paragraph::new(Line::from(Span::styled(
         text,
         Style::default()
@@ -100,498 +192,33 @@ fn draw_update_warning(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(warning, area);
 }
 
-fn listening_history_title(app: &App) -> String {
-    let retained = app.listening_requests.len();
-    let total = app.listening_stats.total_requests;
-    if total > retained as u64 {
-        format!(" Live Requests ({retained} retained of {total}) ")
-    } else {
-        " Live Requests ".to_string()
+fn display_target(target: &str, width: usize) -> String {
+    if target.width() <= width {
+        return target.to_owned();
     }
-}
-
-fn draw_listening(frame: &mut Frame, app: &App, area: Rect) {
-    let show_search = app.search_active || !app.search_query.is_empty();
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(if show_search {
-            vec![
-                Constraint::Length(5), // Header & Stats
-                Constraint::Length(3), // Search bar
-                Constraint::Min(0),    // Requests List
-            ]
-        } else {
-            vec![
-                Constraint::Length(5), // Header & Stats
-                Constraint::Length(0), // No search bar
-                Constraint::Min(0),    // Requests List
-            ]
-        })
-        .split(area);
-
-    // Header & Stats
-    let header_chunks = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(60), // Connection Info
-            Constraint::Percentage(40), // Stats
-        ])
-        .split(chunks[0]);
-
-    // Connection Info Block
-    let connection_block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(colors::PRIMARY))
-        .title(" Tunnel Connection ");
-
-    let connection_status_text = if app.listening_connected {
-        vec![
-            Line::from(vec![
-                Span::styled(
-                    "ENDPOINT  ",
-                    Style::default()
-                        .fg(colors::PRIMARY)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(&app.listening_endpoint),
-            ]),
-            Line::from(vec![
-                Span::styled(
-                    "TARGET    ",
-                    Style::default()
-                        .fg(colors::PRIMARY)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(&app.listening_target),
-            ]),
-            Line::from(vec![
-                Span::styled(
-                    "STATUS    ",
-                    Style::default()
-                        .fg(colors::PRIMARY)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    "● Connected",
-                    Style::default()
-                        .fg(colors::SUCCESS)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]),
-        ]
-    } else if let Some(err) = &app.listening_error {
-        let (symbol, color) = if err.starts_with("Reconnecting") {
-            ("⟳", colors::WARNING)
-        } else {
-            ("✗", colors::ERROR)
-        };
-        vec![Line::from(vec![
-            Span::styled(
-                "STATUS    ",
-                Style::default()
-                    .fg(colors::PRIMARY)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("{} {}", symbol, err),
-                Style::default().fg(color).add_modifier(Modifier::BOLD),
-            ),
-        ])]
-    } else {
-        let spinner_chars = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
-        let spinner = spinner_chars[app.loading_frame % spinner_chars.len()];
-        vec![
-            Line::from(vec![
-                Span::styled(
-                    "ENDPOINT  ",
-                    Style::default()
-                        .fg(colors::PRIMARY)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(&app.listening_endpoint),
-            ]),
-            Line::from(vec![
-                Span::styled(
-                    "TARGET    ",
-                    Style::default()
-                        .fg(colors::PRIMARY)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(&app.listening_target),
-            ]),
-            Line::from(vec![
-                Span::styled(
-                    "STATUS    ",
-                    Style::default()
-                        .fg(colors::PRIMARY)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("{} Connecting...", spinner),
-                    Style::default()
-                        .fg(colors::WARNING)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]),
-        ]
+    let Some((scheme, rest)) = target.split_once("://") else {
+        return middle(target, width);
     };
-
-    let connection_info = Paragraph::new(connection_status_text).block(connection_block);
-    frame.render_widget(connection_info, header_chunks[0]);
-
-    // Stats Block
-    let stats_block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(colors::SECONDARY))
-        .title(" Statistics ");
-
-    let stats_text = vec![
-        Line::from(vec![
-            Span::styled("TOTAL    ", Style::default().fg(colors::TEXT)),
-            Span::styled(
-                app.listening_stats.total_requests.to_string(),
-                Style::default()
-                    .fg(colors::INFO)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("SUCCESS  ", Style::default().fg(colors::TEXT)),
-            Span::styled(
-                app.listening_stats.successful_forwards.to_string(),
-                Style::default()
-                    .fg(colors::SUCCESS)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("FAILED   ", Style::default().fg(colors::TEXT)),
-            Span::styled(
-                app.listening_stats.failed_forwards.to_string(),
-                Style::default()
-                    .fg(colors::ERROR)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]),
-    ];
-
-    let stats_info = Paragraph::new(stats_text).block(stats_block);
-    frame.render_widget(stats_info, header_chunks[1]);
-
-    // Search bar
-    if show_search {
-        draw_search_bar(frame, app, chunks[1]);
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let mut host = format!("{scheme}://{authority}");
+    if host.width() + 2 > width && scheme == "http" {
+        host = authority.to_owned();
     }
-
-    let requests_area = chunks[2];
-
-    let filtered_indices =
-        crate::app::App::filter_requests(&app.listening_requests, &app.search_query);
-
-    // Requests List
-    if filtered_indices.is_empty() {
-        let message = if app.listening_requests.is_empty() {
-            "Waiting for webhooks..."
-        } else {
-            "No matching requests"
-        };
-        let no_requests_block = Block::default()
-            .borders(Borders::ALL)
-            .title(listening_history_title(app))
-            .border_style(Style::default().fg(colors::MUTED));
-
-        let mut lines = Vec::new();
-        if app.listening_requests.is_empty() {
-            lines.extend(logo_frame_lines(
-                app,
-                no_requests_block.inner(requests_area),
-                1,
-            ));
-        }
-        lines.push(Line::from(Span::styled(
-            message,
-            Style::default().fg(colors::MUTED),
-        )));
-
-        let no_requests = Paragraph::new(lines)
-            .alignment(Alignment::Center)
-            .block(no_requests_block);
-
-        frame.render_widget(no_requests, requests_area);
-    } else {
-        let rows: Vec<Row> = filtered_indices
-            .iter()
-            .enumerate()
-            .map(|(display_idx, &real_idx)| {
-                let request = &app.listening_requests[real_idx];
-                let is_selected = display_idx == app.selected_request_index;
-                let style = if is_selected {
-                    Style::default()
-                        .fg(colors::SECONDARY)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(colors::TEXT)
-                };
-
-                let time_display = "Just now";
-
-                let method_style = match request.method.as_str() {
-                    "GET" => style.fg(colors::INFO),
-                    "POST" => style.fg(colors::SUCCESS),
-                    "PUT" => style.fg(colors::WARNING),
-                    "DELETE" => style.fg(colors::ERROR),
-                    "PATCH" => style.fg(colors::ACCENT),
-                    _ => style.fg(colors::TEXT),
-                };
-
-                Row::new(vec![
-                    Cell::from(time_display).style(style.fg(colors::MUTED)),
-                    Cell::from(request.method.clone()).style(method_style),
-                    Cell::from(request.path.clone().unwrap_or(request.url.clone())).style(style),
-                    Cell::from(format!("{} headers", request.headers.len()))
-                        .style(style.fg(colors::MUTED)),
-                ])
-            })
-            .collect();
-
-        let headers = Row::new(vec!["Time", "Method", "Path", "Details"])
-            .style(
-                Style::default()
-                    .fg(colors::PRIMARY)
-                    .add_modifier(Modifier::BOLD),
-            )
-            .bottom_margin(1);
-
-        let requests_table = Table::new(
-            rows,
-            [
-                Constraint::Percentage(15), // Time
-                Constraint::Percentage(15), // Method
-                Constraint::Percentage(50), // Path
-                Constraint::Percentage(20), // Details
-            ],
-        )
-        .header(headers)
-        .block(
-            Block::default()
-                .title(listening_history_title(app))
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(colors::PRIMARY)),
-        )
-        .row_highlight_style(Style::default().add_modifier(Modifier::BOLD))
-        .highlight_symbol("> ");
-
-        let mut table_state = TableState::default();
-        table_state.select(Some(app.selected_request_index));
-
-        frame.render_stateful_widget(requests_table, requests_area, &mut table_state);
+    if path.is_empty() || host.width() + 2 > width {
+        return middle(&host, width);
     }
+    format!("{host}/{}", middle(path, width - host.width() - 1))
 }
 
 fn draw_search_bar(frame: &mut Frame, app: &App, area: Rect) {
-    let search_border_color = if app.search_active {
-        colors::PRIMARY
+    let width = usize::from(area.width).saturating_sub(2);
+    let text = if app.search_active {
+        input(&app.search_query, width)
     } else {
-        colors::MUTED
+        middle(&app.search_query, width)
     };
-    let cursor = if app.search_active { "▎" } else { "" };
-    let title = if matches!(app.state, AppState::Tunneling) {
-        if area.width >= 74 {
-            " Filter: method: status: path: header: pinned: "
-        } else {
-            " Filter: field:value "
-        }
-    } else {
-        " Filter "
-    };
-    let search = Paragraph::new(format!("/{}{}", app.search_query, cursor))
-        .style(Style::default().fg(colors::TEXT))
-        .block(
-            Block::default()
-                .title(title)
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(search_border_color)),
-        );
-    frame.render_widget(search, area);
-}
-
-struct TunnelMetric {
-    label: &'static str,
-    value: String,
-    value_color: Color,
-    min_width: u16,
-}
-
-impl TunnelMetric {
-    fn new(
-        label: &'static str,
-        value: impl Into<String>,
-        value_color: Color,
-        min_width: u16,
-    ) -> Self {
-        Self {
-            label,
-            value: value.into(),
-            value_color,
-            min_width,
-        }
-    }
-
-    fn width(&self) -> u16 {
-        let content_width = self.label.chars().count() + 1 + self.value.chars().count() + 2;
-        let content_width = u16::try_from(content_width).unwrap_or(u16::MAX);
-
-        self.min_width.max(content_width)
-    }
-}
-
-fn tunnel_metric_cells(
-    app: &App,
-    avg_duration: String,
-    last_display: String,
-    last_color: Color,
-    pinned_count: usize,
-) -> Vec<TunnelMetric> {
-    let (follow_display, follow_color) = if app.is_tunnel_follow_pinned() {
-        ("Paused", colors::WARNING)
-    } else {
-        ("Live", colors::SUCCESS)
-    };
-    let (view_display, view_color) = if app.tunnel_pinned_only {
-        ("Pinned", colors::ACCENT)
-    } else {
-        ("All", colors::MUTED)
-    };
-
-    let mut metrics = vec![
-        TunnelMetric::new(
-            "Requests",
-            app.tunnel_stats.total.to_string(),
-            colors::INFO,
-            11,
-        ),
-        TunnelMetric::new(
-            "2xx",
-            app.tunnel_stats.status_2xx.to_string(),
-            colors::SUCCESS,
-            7,
-        ),
-        TunnelMetric::new(
-            "4xx",
-            app.tunnel_stats.status_4xx.to_string(),
-            colors::WARNING,
-            7,
-        ),
-        TunnelMetric::new(
-            "5xx",
-            app.tunnel_stats.status_5xx.to_string(),
-            colors::ERROR,
-            7,
-        ),
-        TunnelMetric::new("Err", app.tunnel_stats.failed.to_string(), colors::ERROR, 7),
-    ];
-
-    if pinned_count > 0 {
-        metrics.push(TunnelMetric::new(
-            "Pins",
-            pinned_count.to_string(),
-            colors::ACCENT,
-            7,
-        ));
-    }
-
-    metrics.push(TunnelMetric::new(
-        "Follow",
-        follow_display,
-        follow_color,
-        13,
-    ));
-    metrics.push(TunnelMetric::new("View", view_display, view_color, 10));
-    metrics.push(TunnelMetric::new("Avg", avg_duration, colors::SECONDARY, 8));
-    metrics.push(TunnelMetric::new("Last", last_display, last_color, 9));
-
-    metrics
-}
-
-fn render_tunnel_metric_row(frame: &mut Frame, area: Rect, metrics: &[TunnelMetric]) {
-    if area.is_empty() {
-        return;
-    }
-
-    let right = area.x.saturating_add(area.width);
-    let mut x = area.x;
-
-    for metric in metrics {
-        let width = metric.width();
-        if x.saturating_add(width) > right {
-            break;
-        }
-
-        let metric_area = Rect::new(x, area.y, width, area.height);
-        let metric_text = Line::from(vec![
-            Span::styled(metric.label, Style::default().fg(colors::MUTED)),
-            Span::raw(" "),
-            Span::styled(
-                metric.value.as_str(),
-                Style::default()
-                    .fg(metric.value_color)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]);
-
-        frame.render_widget(Paragraph::new(metric_text), metric_area);
-        x = x.saturating_add(width);
-    }
-}
-
-fn tunnel_table_constraints(width: u16) -> [Constraint; 8] {
-    if width < 90 {
-        [
-            Constraint::Length(8),  // ID
-            Constraint::Length(5),  // Age
-            Constraint::Length(7),  // Method
-            Constraint::Min(14),    // Path
-            Constraint::Length(7),  // Status
-            Constraint::Length(9),  // Duration
-            Constraint::Length(0),  // Size moves to details at narrow widths
-            Constraint::Length(15), // From
-        ]
-    } else {
-        [
-            Constraint::Length(8),  // ID
-            Constraint::Length(6),  // Age
-            Constraint::Length(8),  // Method
-            Constraint::Min(20),    // Path
-            Constraint::Length(8),  // Status
-            Constraint::Length(10), // Duration
-            Constraint::Length(8),  // Size
-            Constraint::Length(15), // From
-        ]
-    }
-}
-
-fn format_tunnel_request_age(received_at: std::time::Instant) -> String {
-    let elapsed = received_at.elapsed();
-    let total_seconds = elapsed.as_secs();
-
-    if total_seconds < 1 {
-        "now".to_string()
-    } else if total_seconds < 60 {
-        format!("{}s", total_seconds)
-    } else if total_seconds < 3600 {
-        format!("{}m", total_seconds / 60)
-    } else {
-        format!("{}h", total_seconds / 3600)
-    }
-}
-
-fn format_request_duration(
-    received_at: std::time::Instant,
-    completed_at: Option<std::time::Instant>,
-) -> String {
-    completed_at
-        .map(|completed_at| format!("{}ms", completed_at.duration_since(received_at).as_millis()))
-        .unwrap_or_else(|| "--".to_string())
+    put(frame, area, 0, "/", ACCENT);
+    put(frame, area, 2, &text, PLAIN);
 }
 
 fn format_body_size(size: Option<u64>) -> String {
@@ -607,124 +234,8 @@ fn format_body_size(size: Option<u64>) -> String {
     }
 }
 
-fn method_color(method: &str) -> Color {
-    match method {
-        "GET" | "HEAD" => colors::INFO,
-        "POST" => colors::SUCCESS,
-        "PUT" | "PATCH" => colors::WARNING,
-        "DELETE" => colors::ERROR,
-        "OPTIONS" => colors::PRIMARY,
-        _ => colors::TEXT,
-    }
-}
-
-fn header_value<'a>(
-    headers: &'a std::collections::HashMap<String, String>,
-    name: &str,
-) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(name))
-        .map(|(_, value)| value.trim())
-        .filter(|value| !value.is_empty())
-}
-
-fn parse_forwarded_source(value: &str) -> Option<String> {
-    value.split(';').find_map(|part| {
-        let (key, value) = part.split_once('=')?;
-        if key.trim().eq_ignore_ascii_case("for") {
-            Some(value.trim().trim_matches('"').to_string())
-        } else {
-            None
-        }
-    })
-}
-
-fn tunnel_request_source(headers: &std::collections::HashMap<String, String>) -> String {
-    if let Some(value) =
-        header_value(headers, "cf-connecting-ip").or_else(|| header_value(headers, "x-real-ip"))
-    {
-        return value.to_string();
-    }
-
-    if let Some(value) = header_value(headers, "x-forwarded-for")
-        && let Some(first_ip) = value.split(',').map(str::trim).find(|ip| !ip.is_empty())
-    {
-        return first_ip.to_string();
-    }
-
-    if let Some(value) = header_value(headers, "forwarded")
-        && let Some(source) = parse_forwarded_source(value)
-    {
-        return source;
-    }
-
-    "--".to_string()
-}
-
-fn tunnel_request_path(request: &TunnelRequest) -> String {
-    if request.query_string.is_empty() {
-        request.path.clone()
-    } else {
-        format!("{}?{}", request.path, request.query_string)
-    }
-}
-
-fn tunnel_status_display(request: &TunnelRequest) -> (String, Color) {
-    if let Some(status) = request.status {
-        (status.to_string(), colors::for_http_status(status))
-    } else if request.error.is_some() {
-        ("ERR".to_string(), colors::ERROR)
-    } else {
-        ("...".to_string(), colors::WARNING)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum TunnelRequestTone {
-    Success,
-    ClientError,
-    ServerError,
-    Failed,
-    Pending,
-    Other,
-}
-
-fn tunnel_request_tone(request: &TunnelRequest) -> TunnelRequestTone {
-    if request.error.is_some() {
-        return TunnelRequestTone::Failed;
-    }
-
-    match request.status {
-        Some(200..=299) => TunnelRequestTone::Success,
-        Some(400..=499) => TunnelRequestTone::ClientError,
-        Some(500..=599) => TunnelRequestTone::ServerError,
-        Some(_) => TunnelRequestTone::Other,
-        None => TunnelRequestTone::Pending,
-    }
-}
-
-fn tunnel_row_style(request: &TunnelRequest) -> Style {
-    let tone = tunnel_request_tone(request);
-    let mut style = Style::default();
-    if matches!(
-        tone,
-        TunnelRequestTone::ServerError | TunnelRequestTone::Failed
-    ) {
-        style = style.add_modifier(Modifier::BOLD);
-    }
-
-    style
-}
-
-fn request_duration_ms(request: &TunnelRequest) -> Option<u128> {
-    request
-        .completed_at
-        .map(|completed_at| completed_at.duration_since(request.received_at).as_millis())
-}
-
-fn request_duration_color(request: &TunnelRequest) -> Color {
-    match request_duration_ms(request) {
+fn request_duration_color(duration: Option<u64>) -> Color {
+    match duration {
         Some(0..=99) => colors::MUTED,
         Some(100..=999) => colors::SECONDARY,
         Some(_) => colors::WARNING,
@@ -733,7 +244,7 @@ fn request_duration_color(request: &TunnelRequest) -> Color {
 }
 
 fn compact_tunnel_request_id(request_id: &str) -> String {
-    let compact: String = request_id.chars().take(6).collect();
+    let compact = middle(request_id, 8);
     if compact.is_empty() {
         "--".to_string()
     } else {
@@ -750,44 +261,12 @@ fn tunnel_request_id_display(request: &TunnelRequest) -> String {
     }
 }
 
-fn truncate_table_value(value: &str, max_chars: usize) -> String {
-    let mut chars = value.chars();
-    let truncated: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{}...", truncated)
-    } else {
-        truncated
-    }
-}
-
-fn tunnel_request_table_row(request: &TunnelRequest) -> Row<'static> {
-    let age_display = format_tunnel_request_age(request.received_at);
-    let method_fg = method_color(request.method.as_str());
-    let path_display = tunnel_request_path(request);
-    let (status_display, status_color) = tunnel_status_display(request);
-    let duration_display = format_request_duration(request.received_at, request.completed_at);
-    let size_display = format_body_size(request.body_size);
-    let source_display = tunnel_request_source(&request.headers);
-
-    Row::new(vec![
-        Cell::from(tunnel_request_id_display(request)).style(Style::default().fg(colors::ACCENT)),
-        Cell::from(age_display).style(Style::default().fg(colors::MUTED)),
-        Cell::from(request.method.clone()).style(Style::default().fg(method_fg)),
-        Cell::from(path_display).style(Style::default().fg(colors::TEXT)),
-        Cell::from(status_display).style(Style::default().fg(status_color)),
-        Cell::from(duration_display).style(Style::default().fg(request_duration_color(request))),
-        Cell::from(size_display).style(Style::default().fg(colors::MUTED)),
-        Cell::from(source_display).style(Style::default().fg(colors::MUTED)),
-    ])
-    .style(tunnel_row_style(request))
-}
-
 fn compact_content_type(headers: &std::collections::HashMap<String, String>) -> Option<String> {
     header_value(headers, "content-type")
         .and_then(|value| value.split(';').next())
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(|value| truncate_table_value(value, 34))
+        .map(|value| middle(value, 34))
 }
 
 fn format_header_count(count: usize) -> String {
@@ -807,17 +286,22 @@ fn tunnel_metadata_summary(
         .and_then(compact_content_type)
         .unwrap_or_else(|| "--".to_string());
 
+    let media = match content_type.as_str() {
+        "application/json" => "JSON",
+        "text/plain" => "text",
+        "text/html" => "HTML",
+        other => other,
+    };
     format!(
-        "{} | type {} | body {}",
+        "{} · {media} · {}",
         format_header_count(header_count),
-        content_type,
         format_body_size(body)
     )
 }
 
 fn tunnel_response_metadata_summary(request: &TunnelRequest) -> String {
     if let Some(error) = &request.error {
-        return format!("error {}", truncate_table_value(error, 120));
+        return format!("error {}", middle(error, 120));
     }
 
     if request.status.is_none()
@@ -842,192 +326,49 @@ fn tunnel_response_metadata_summary(request: &TunnelRequest) -> String {
     }
 }
 
-fn owned_line(line: Line<'_>) -> Line<'static> {
-    Line {
-        spans: line
-            .spans
-            .into_iter()
-            .map(|span| Span::styled(span.content.into_owned(), span.style))
-            .collect(),
-        style: line.style,
-        alignment: line.alignment,
+/// Format a bounded prefix. The inline and split previews can each be as
+/// short as one line, where a bare opening brace would hide the actual data.
+fn preview_body_lines(prefix: &str, rows: usize) -> (Vec<Line<'static>>, bool) {
+    if rows == 0 || prefix.is_empty() {
+        return (Vec::new(), !prefix.is_empty());
     }
-}
-
-fn try_pretty_json_preview(trimmed_body: &str) -> Option<String> {
-    if !trimmed_body.starts_with('{') && !trimmed_body.starts_with('[') {
-        return None;
-    }
-
-    serde_json::from_str::<serde_json::Value>(trimmed_body)
-        .ok()
-        .and_then(|value| serde_json::to_string_pretty(&value).ok())
-}
-
-fn format_preview_body(body: &str) -> String {
-    let (body, was_truncated) = body
-        .strip_suffix(TRUNCATED_BODY_MARKER)
-        .map_or((body, false), |body| (body, true));
-    let trimmed = body.trim();
-
-    let mut preview = try_pretty_json_preview(trimmed).unwrap_or_else(|| body.to_string());
-
-    if was_truncated {
-        if !preview.ends_with('\n') {
-            preview.push('\n');
+    let mut lines = JsonHighlighter::highlight_json(prefix);
+    let compact = rows <= 2 && lines.len() > rows && prefix.trim_start().starts_with(['{', '[']);
+    if compact {
+        lines.retain(|line| {
+            line.spans
+                .iter()
+                .any(|span| !matches!(span.content.trim(), "" | "{" | "}" | "[" | "]" | ","))
+        });
+        if lines.is_empty() {
+            return (
+                vec![Line::from(prefix.split_whitespace().collect::<String>())],
+                false,
+            );
         }
-        preview.push_str("...(truncated)");
     }
-
-    preview
-}
-
-fn preview_body_lines(body: Option<&str>, max_lines: usize) -> Vec<Line<'static>> {
-    let Some(body) = body.filter(|body| !body.is_empty()) else {
-        return Vec::new();
-    };
-
-    let preview = format_preview_body(body);
-    let highlighted_lines = JsonHighlighter::highlight_json(&preview);
-    let total_lines = highlighted_lines.len();
-
-    let mut lines: Vec<Line<'static>> = highlighted_lines
-        .into_iter()
-        .take(max_lines)
-        .map(owned_line)
-        .collect();
-
-    if total_lines > max_lines {
-        lines.push(Line::from(Span::styled(
-            format!("... {} more lines", total_lines - max_lines),
-            Style::default().fg(colors::MUTED),
-        )));
+    let more = lines.len() > rows;
+    lines.truncate(rows);
+    if compact {
+        for line in &mut lines {
+            if line
+                .spans
+                .first()
+                .is_some_and(|s| s.content.trim().is_empty())
+            {
+                line.spans.remove(0);
+            }
+        }
+        if let Some(last) = lines.last_mut() {
+            if last.spans.last().is_some_and(|s| s.content == ",") {
+                last.spans.pop();
+            }
+            if more {
+                last.spans.push(Span::styled(" …", DIM));
+            }
+        }
     }
-
-    lines
-}
-
-fn tunnel_expanded_section_cell(
-    title: &'static str,
-    summary: String,
-    title_color: Color,
-) -> Cell<'static> {
-    Cell::from(Line::from(vec![
-        Span::styled(
-            format!("{:<9}", title),
-            Style::default()
-                .fg(title_color)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(summary, Style::default().fg(colors::MUTED)),
-    ]))
-}
-
-fn tunnel_expanded_request_section_row(request: &TunnelRequest) -> Row<'static> {
-    Row::new(vec![
-        Cell::from(""),
-        Cell::from(""),
-        Cell::from(""),
-        tunnel_expanded_section_cell(
-            "Request",
-            tunnel_metadata_summary(Some(&request.headers), request.body_size),
-            colors::PRIMARY,
-        ),
-        Cell::from(""),
-        Cell::from(""),
-        Cell::from(format_body_size(request.body_size)).style(Style::default().fg(colors::TEXT)),
-        Cell::from(tunnel_request_source(&request.headers))
-            .style(Style::default().fg(colors::TEXT)),
-    ])
-    .style(tunnel_row_style(request))
-}
-
-fn tunnel_expanded_response_section_row(request: &TunnelRequest) -> Row<'static> {
-    let (status_display, status_color) = tunnel_status_display(request);
-
-    Row::new(vec![
-        Cell::from(""),
-        Cell::from(""),
-        Cell::from(""),
-        tunnel_expanded_section_cell(
-            "Response",
-            tunnel_response_metadata_summary(request),
-            colors::SECONDARY,
-        ),
-        Cell::from(status_display).style(Style::default().fg(status_color)),
-        Cell::from(format_request_duration(
-            request.received_at,
-            request.completed_at,
-        ))
-        .style(Style::default().fg(request_duration_color(request))),
-        Cell::from(format_body_size(request.response_body_size))
-            .style(Style::default().fg(colors::TEXT)),
-        Cell::from(""),
-    ])
-    .style(tunnel_row_style(request))
-}
-
-fn tunnel_expanded_preview_row(
-    request: &TunnelRequest,
-    label: &'static str,
-    preview_line: Line<'static>,
-) -> Row<'static> {
-    let mut spans = vec![Span::styled(
-        format!("{:<9}", label),
-        Style::default().fg(colors::MUTED),
-    )];
-    spans.extend(preview_line.spans);
-
-    Row::new(vec![
-        Cell::from(""),
-        Cell::from(""),
-        Cell::from(""),
-        Cell::from(Line {
-            spans,
-            style: preview_line.style,
-            alignment: preview_line.alignment,
-        }),
-        Cell::from(""),
-        Cell::from(""),
-        Cell::from(""),
-        Cell::from(""),
-    ])
-    .style(tunnel_row_style(request))
-}
-
-fn tunnel_expanded_body_rows(
-    request: &TunnelRequest,
-    label: &'static str,
-    body: Option<&str>,
-) -> Vec<Row<'static>> {
-    preview_body_lines(body, 3)
-        .into_iter()
-        .enumerate()
-        .map(|(index, line)| {
-            tunnel_expanded_preview_row(request, if index == 0 { label } else { "" }, line)
-        })
-        .collect()
-}
-
-fn tunnel_request_expanded_rows(request: &TunnelRequest) -> Vec<Row<'static>> {
-    let mut rows = vec![tunnel_expanded_request_section_row(request)];
-    rows.extend(tunnel_expanded_body_rows(
-        request,
-        "req body",
-        request.body.as_deref(),
-    ));
-
-    rows.push(tunnel_expanded_response_section_row(request));
-
-    if request.error.is_none() {
-        rows.extend(tunnel_expanded_body_rows(
-            request,
-            "res body",
-            request.response_body.as_deref(),
-        ));
-    }
-
-    rows
+    (lines, more)
 }
 
 fn tunnel_test_curl(subdomain: Option<&str>) -> Option<String> {
@@ -1037,8 +378,17 @@ fn tunnel_test_curl(subdomain: Option<&str>) -> Option<String> {
 }
 
 fn logo_frame_lines(app: &App, content_area: Rect, following_lines: usize) -> Vec<Line<'static>> {
-    let Some(frame) = app.logo_frame.as_deref() else {
-        return Vec::new();
+    let first_frame;
+    let frame = if let Some(frame) = app.logo_frame.as_deref() {
+        frame
+    } else {
+        if usize::from(content_area.width) < crate::logo::TUI_COLS
+            || usize::from(content_area.height) <= crate::logo::TUI_ROWS + following_lines
+        {
+            return Vec::new();
+        }
+        first_frame = crate::logo::animation_frame(std::time::Duration::ZERO);
+        &first_frame
     };
 
     let frame_lines = frame.lines().collect::<Vec<_>>();
@@ -1055,6 +405,8 @@ fn logo_frame_lines(app: &App, content_area: Rect, following_lines: usize) -> Ve
         return Vec::new();
     }
 
+    app.logo_visible
+        .set(!app.help_open && !app.tunnel_actions_open);
     let top_padding = content_height.saturating_sub(required_height) / 2;
     let mut lines = std::iter::repeat_with(|| Line::from(""))
         .take(top_padding)
@@ -1069,941 +421,47 @@ fn logo_frame_lines(app: &App, content_area: Rect, following_lines: usize) -> Ve
     lines
 }
 
-fn tunnel_empty_block(title: &'static str) -> Block<'static> {
-    Block::default()
-        .title(title)
-        .borders(Borders::TOP)
-        .border_style(Style::default().fg(colors::MUTED))
-}
-
-fn render_tunnel_empty_lines(
-    frame: &mut Frame,
-    area: Rect,
-    title: &'static str,
-    lines: Vec<Line<'static>>,
-) {
-    let empty = Paragraph::new(lines)
-        .alignment(Alignment::Center)
-        .block(tunnel_empty_block(title));
-
-    frame.render_widget(empty, area);
-}
-
-fn draw_tunnel_empty_state(frame: &mut Frame, app: &App, area: Rect) {
-    let command = tunnel_test_curl(app.tunnel_subdomain.as_deref());
-    let following_lines = if command.is_some() { 5 } else { 4 };
-    let content_area = tunnel_empty_block(" Live Requests ").inner(area);
-    let mut lines = logo_frame_lines(app, content_area, following_lines);
-
-    if lines.is_empty() {
-        lines.push(Line::from(""));
-    }
-
-    lines.push(Line::from(Span::styled(
-        "Waiting for requests",
-        Style::default()
-            .fg(colors::TEXT)
-            .add_modifier(Modifier::BOLD),
-    )));
-    lines.push(Line::from(""));
-
-    if let Some(command) = command {
-        lines.push(Line::from(Span::styled(
-            "Try",
-            Style::default().fg(colors::MUTED),
-        )));
-        lines.push(Line::from(Span::styled(
-            command,
-            Style::default()
-                .fg(colors::PRIMARY)
-                .add_modifier(Modifier::BOLD),
-        )));
-    } else {
-        lines.push(Line::from(Span::styled(
-            "Tunnel URL will appear when the connection is ready",
-            Style::default().fg(colors::MUTED),
-        )));
-    }
-
-    render_tunnel_empty_lines(frame, area, " Live Requests ", lines);
-}
-
-fn draw_tunnel_no_matches(frame: &mut Frame, app: &App, area: Rect) {
-    let lines = vec![
-        Line::from(""),
-        Line::from(Span::styled(
-            "No matching requests",
-            Style::default()
-                .fg(colors::TEXT)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("Filter ", Style::default().fg(colors::MUTED)),
-            Span::styled(
-                format!("/{}", app.search_query),
-                Style::default().fg(colors::PRIMARY),
-            ),
-        ]),
-        Line::from(Span::styled(
-            "Esc clears the filter",
-            Style::default().fg(colors::MUTED),
-        )),
-    ];
-
-    render_tunnel_empty_lines(frame, area, " Live Requests ", lines);
-}
-
-fn draw_tunnel_no_pinned(frame: &mut Frame, area: Rect) {
-    let lines = vec![
-        Line::from(""),
-        Line::from(Span::styled(
-            "No pinned requests",
-            Style::default()
-                .fg(colors::TEXT)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("Press ", Style::default().fg(colors::MUTED)),
-            Span::styled(
-                "Tab",
-                Style::default()
-                    .fg(colors::SECONDARY)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" for all requests", Style::default().fg(colors::MUTED)),
-        ]),
-        Line::from(vec![
-            Span::styled("Use ", Style::default().fg(colors::MUTED)),
-            Span::styled(
-                "P",
-                Style::default()
-                    .fg(colors::SECONDARY)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                " to pin a selected request",
-                Style::default().fg(colors::MUTED),
-            ),
-        ]),
-    ];
-
-    render_tunnel_empty_lines(frame, area, " Pinned Requests ", lines);
-}
-
-fn draw_tunneling(frame: &mut Frame, app: &App, area: Rect) {
-    let route_info = if app.guest_claim_command().is_some() {
-        let claim = if app.guest_named {
-            "Paid name"
-        } else {
-            "Free assignment if eligible"
-        };
-        Some(format!(
-            "G Copy claim command · {claim} · Discards guest history"
-        ))
-    } else {
-        app.static_route_settings.as_ref().map(|settings| {
-            if settings.assigned {
-                return "Persistent URL · Reject offline · Use --ephemeral for a temporary URL"
-                    .to_owned();
-            }
-            let mode = match settings.offline_behavior {
-                Some("buffer") => "Offline 202 after storage",
-                Some("reject") => "Reject offline",
-                _ => "Offline policy unknown",
-            };
-            let count = settings
-                .buffered_count
-                .map_or_else(|| "?".into(), |n| n.to_string());
-            let drain = if settings.replay_buffered {
-                "replay on connect"
-            } else {
-                "leave queued"
-            };
-            format!("{mode} · {count} queued at connect · {drain}")
-        })
-    };
-    let header_height = if app.tunnel_status_message.is_some() || route_info.is_some() {
-        5
-    } else {
-        4
-    };
-    let show_search = app.search_active || !app.search_query.is_empty();
-    let pinned_count = app.tunnel_pinned_count();
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(if show_search {
-            vec![
-                Constraint::Length(header_height), // Compact tunnel header
-                Constraint::Length(3),             // Statistics
-                Constraint::Length(3),             // Filter
-                Constraint::Min(0),                // Requests table
-            ]
-        } else {
-            vec![
-                Constraint::Length(header_height), // Compact tunnel header
-                Constraint::Length(3),             // Statistics
-                Constraint::Length(0),             // No filter
-                Constraint::Min(0),                // Requests table
-            ]
-        })
-        .split(area);
-
-    // Header with tunnel URL and status
-    let tunnel_url = if let Some(subdomain) = &app.tunnel_subdomain {
-        format!("https://{}", subdomain)
-    } else {
-        "Connecting...".to_string()
-    };
-
-    let target_url = app
-        .tunnel_target_url
-        .trim_start_matches("http://")
-        .to_owned();
-
-    let is_reconnecting = app
-        .tunnel_error
-        .as_ref()
-        .is_some_and(|e| e.starts_with("Reconnecting"));
-
-    let status_symbol = if app.tunnel_connected {
-        "●"
-    } else if is_reconnecting {
-        "⟳"
-    } else if app.tunnel_error.is_some() {
-        "✗"
-    } else {
-        let spinner_chars = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
-        spinner_chars[app.loading_frame % spinner_chars.len()]
-    };
-    let status_color = if app.tunnel_connected {
-        colors::SUCCESS
-    } else if is_reconnecting {
-        colors::WARNING
-    } else if app.tunnel_error.is_some() {
-        colors::ERROR
-    } else {
-        colors::WARNING
-    };
-
-    let status_text = if app.tunnel_connected {
-        "connected"
-    } else if let Some(err) = &app.tunnel_error {
-        err.as_str()
-    } else {
-        "connecting"
-    };
-
-    let uptime_text = if let Some(connected_at) = app.tunnel_connected_at {
-        let elapsed = connected_at.elapsed();
-        let total_seconds = elapsed.as_secs();
-        let hours = total_seconds / 3600;
-        let minutes = (total_seconds % 3600) / 60;
-        let seconds = total_seconds % 60;
-
-        if hours > 0 {
-            format!("{}h {}m", hours, minutes)
-        } else if minutes > 0 {
-            format!("{}m {}s", minutes, seconds)
-        } else {
-            format!("{}s", seconds)
-        }
-    } else {
-        String::new()
-    };
-
-    let mode_text = if let Some(expiry) = app.guest_expires_at {
-        let remaining = (expiry - chrono::Utc::now()).num_seconds().max(0);
-        if remaining == 0 {
-            "guest expired".to_owned()
-        } else {
-            format!("guest {:02}:{:02} left", remaining / 60, remaining % 60)
-        }
-    } else if app
-        .static_route_settings
-        .as_ref()
-        .is_some_and(|s| s.assigned)
-    {
-        "assigned".to_owned()
-    } else if app.tunnel_is_static {
-        "static".to_owned()
-    } else {
-        "ephemeral".to_owned()
-    };
-
-    let mut header_text = vec![
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled(
-                "hooklistener",
-                Style::default()
-                    .fg(colors::TEXT)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                format!("{} {}", status_symbol, status_text),
-                Style::default()
-                    .fg(status_color)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                mode_text,
-                Style::default()
-                    .fg(colors::ACCENT)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            if !uptime_text.is_empty() {
-                Span::styled(
-                    format!("  uptime {}", uptime_text),
-                    Style::default().fg(colors::MUTED),
-                )
-            } else {
-                Span::raw("")
-            },
-        ]),
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled(
-                tunnel_url,
-                Style::default()
-                    .fg(colors::PRIMARY)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("  →  ", Style::default().fg(colors::MUTED)),
-            Span::styled(
-                target_url,
-                Style::default()
-                    .fg(colors::ACCENT)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]),
-    ];
-
-    // Show tunnel status message (e.g. "URL copied to clipboard!")
-    if let Some(feedback) = &app.tunnel_status_message {
-        header_text.push(Line::from(Span::styled(
-            format!(" [{}] {}", feedback_label(feedback.kind), feedback.message),
-            Style::default()
-                .fg(feedback_color(feedback.kind))
-                .add_modifier(Modifier::BOLD),
-        )));
-    } else if let Some(info) = route_info {
-        header_text.push(Line::from(Span::styled(
-            format!(" {info}"),
-            Style::default().fg(colors::MUTED),
-        )));
-    }
-
-    let header = Paragraph::new(header_text).block(
-        Block::default()
-            .title(" HTTP Tunnel ")
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(colors::PRIMARY)),
-    );
-
-    frame.render_widget(header, chunks[0]);
-
-    // Statistics
-    let avg_duration = app
-        .tunnel_stats
-        .total_duration_ms
-        .checked_div(app.tunnel_stats.success)
-        .map(|duration| format!("{}ms", duration))
-        .unwrap_or_else(|| "--".to_string());
-
-    let (last_display, last_color) = app
-        .tunnel_requests
-        .back()
-        .map(|request| {
-            if let Some(status) = request.status {
-                let duration = request
-                    .completed_at
-                    .map(|completed_at| completed_at.duration_since(request.received_at));
-                let display = duration
-                    .map(|duration| format!("{} {}ms", status, duration.as_millis()))
-                    .unwrap_or_else(|| status.to_string());
-                (display, colors::for_http_status(status))
-            } else if request.error.is_some() {
-                ("error".to_string(), colors::ERROR)
-            } else {
-                ("pending".to_string(), colors::WARNING)
-            }
-        })
-        .unwrap_or_else(|| ("--".to_string(), colors::MUTED));
-
-    let metrics = tunnel_metric_cells(app, avg_duration, last_display, last_color, pinned_count);
-
-    let stats_block = Block::default()
-        .title(" Statistics ")
-        .borders(Borders::TOP)
-        .border_style(Style::default().fg(colors::MUTED));
-    let stats_inner = stats_block.inner(chunks[1]);
-    let metrics_area = Rect {
-        x: stats_inner.x.saturating_add(1),
-        width: stats_inner.width.saturating_sub(1),
-        ..stats_inner
-    };
-
-    frame.render_widget(stats_block, chunks[1]);
-    render_tunnel_metric_row(frame, metrics_area, &metrics);
-
-    if show_search {
-        draw_search_bar(frame, app, chunks[2]);
-    }
-
-    let requests_area = chunks[3];
-
-    // Live Requests table
-    if app.tunnel_requests.is_empty() {
-        draw_tunnel_empty_state(frame, app, requests_area);
-    } else {
-        let filtered_indices = app.visible_tunnel_request_indices();
-
-        if filtered_indices.is_empty() {
-            if app.tunnel_pinned_only && pinned_count == 0 {
-                draw_tunnel_no_pinned(frame, requests_area);
-            } else {
-                draw_tunnel_no_matches(frame, app, requests_area);
-            }
-            return;
-        }
-
-        let table_area = requests_area;
-        let available_rows = table_area.height.saturating_sub(3) as usize; // top border + header + header margin
-
-        if available_rows == 0 {
-            let compact = Paragraph::new("Expand terminal height to view requests")
-                .style(Style::default().fg(colors::MUTED))
-                .alignment(Alignment::Center)
-                .block(
-                    Block::default()
-                        .title(format!(
-                            " {} Requests ({}) ",
-                            if app.tunnel_pinned_only {
-                                "Pinned"
-                            } else {
-                                "Live"
-                            },
-                            filtered_indices.len()
-                        ))
-                        .borders(Borders::TOP)
-                        .border_style(Style::default().fg(colors::MUTED)),
-                );
-            frame.render_widget(compact, table_area);
-            return;
-        }
-
-        // Keep the selected row inside the visible window.
-        let selected_expanded_rows = filtered_indices
-            .get(app.tunnel_selected_index)
-            .and_then(|request_index| app.tunnel_requests.get(*request_index))
-            .filter(|request| {
-                app.tunnel_expanded_request_id.as_deref() == Some(request.request_id.as_str())
-            })
-            .map(|request| tunnel_request_expanded_rows(request).len())
-            .unwrap_or(0);
-        let available_request_rows = available_rows.saturating_sub(selected_expanded_rows);
-        let start_idx = app
-            .tunnel_selected_index
-            .saturating_sub(available_request_rows.saturating_sub(1));
-        let end_idx = (start_idx + available_rows).min(filtered_indices.len());
-        let visible_indices = &filtered_indices[start_idx..end_idx];
-
-        let mut rows: Vec<Row> = Vec::new();
-        let mut selected_row_index = None;
-        for (visible_offset, request_index) in visible_indices.iter().enumerate() {
-            let Some(request) = app.tunnel_requests.get(*request_index) else {
-                continue;
-            };
-            let request_position = start_idx + visible_offset;
-            if request_position == app.tunnel_selected_index {
-                selected_row_index = Some(rows.len());
-            }
-            rows.push(tunnel_request_table_row(request));
-
-            if app.tunnel_expanded_request_id.as_deref() == Some(request.request_id.as_str()) {
-                rows.extend(tunnel_request_expanded_rows(request));
-            }
-        }
-
-        let headers = Row::new(vec![
-            "ID", "Age", "Method", "Path", "Status", "Duration", "Size", "From",
-        ])
-        .style(
-            Style::default()
-                .fg(colors::PRIMARY)
-                .add_modifier(Modifier::BOLD),
-        )
-        .bottom_margin(1);
-
-        let filtered_from = if app.tunnel_pinned_only {
-            pinned_count
-        } else {
-            app.tunnel_requests.len()
-        };
-        let filter_suffix = if app.search_query.is_empty() {
-            String::new()
-        } else {
-            format!(" filtered from {}", filtered_from)
-        };
-        let pinned_suffix = if pinned_count > 0 {
-            format!(" | {} pinned", pinned_count)
-        } else {
-            String::new()
-        };
-        let view_title = if app.tunnel_pinned_only {
-            "Pinned Requests"
-        } else {
-            "Live Requests"
-        };
-        let title = if filtered_indices.len() > available_rows {
-            format!(
-                " {} ({}-{}/{}){}{} | Enter expand | D details ",
-                view_title,
-                start_idx + 1,
-                end_idx,
-                filtered_indices.len(),
-                filter_suffix,
-                pinned_suffix
-            )
-        } else {
-            format!(
-                " {} ({}){}{} | Enter expand | D details ",
-                view_title,
-                filtered_indices.len(),
-                filter_suffix,
-                pinned_suffix
-            )
-        };
-
-        let requests_table = Table::new(rows, tunnel_table_constraints(table_area.width))
-            .header(headers)
-            .block(
-                Block::default()
-                    .title(title)
-                    .borders(Borders::TOP)
-                    .border_style(Style::default().fg(colors::MUTED)),
-            )
-            .row_highlight_style(Style::default().add_modifier(Modifier::BOLD))
-            .highlight_symbol("▸ ");
-
-        let mut table_state = TableState::default();
-        table_state.select(selected_row_index);
-
-        frame.render_stateful_widget(requests_table, table_area, &mut table_state);
-    }
-}
-
 fn draw_request_detail(frame: &mut Frame, app: &App, area: Rect) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3), // Tab bar
-            Constraint::Min(0),    // Tab content
-        ])
-        .split(area);
-
-    if let Some(request) = &app.selected_request {
-        // Include the Response tab only when tunnel response data is available.
-        let mut titles = vec!["Info", "Headers", "Body"];
-        if app.selected_tunnel_response.is_some() {
-            titles.push("Response");
-        }
-        let tab_titles: Vec<Line> = titles.into_iter().map(Line::from).collect();
-
-        let tabs = Tabs::new(tab_titles)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(colors::MUTED)),
-            )
-            .style(Style::default().fg(colors::TEXT))
-            .highlight_style(
-                Style::default()
-                    .fg(colors::SECONDARY)
-                    .add_modifier(Modifier::BOLD),
-            )
-            .select(app.current_tab);
-
-        frame.render_widget(tabs, chunks[0]);
-
-        // Tab content
-        match app.current_tab {
-            0 => draw_info_tab(frame, app, request, chunks[1]),
-            1 => draw_headers_tab(frame, app, request, chunks[1]),
-            2 => draw_body_tab(frame, app, request, chunks[1]),
-            3 => draw_response_tab(frame, app, chunks[1]),
-            _ => {}
-        }
-    }
+    inspector::detail(frame, app, area);
 }
 
-fn line_text(line: &Line<'_>) -> String {
-    line.spans
-        .iter()
-        .map(|span| span.content.as_ref())
-        .collect()
-}
-
-fn highlight_detail_search_match(
-    app: &App,
-    target: DetailSearchTarget,
-    line: Line<'static>,
-) -> Line<'static> {
-    if app.detail_search_matches().binary_search(&target).is_err() {
-        return line;
-    }
-
-    let indices = detail_match_indices(
-        &line_text(&line),
-        app.detail_search_text(),
-        app.detail_search_is_fuzzy(),
-    );
-    if indices.is_empty() {
-        return line;
-    }
-
-    let is_active = app.active_detail_search_match() == Some(target);
-    let line_style = line.style;
-    let alignment = line.alignment;
-    let mut highlighted_spans = Vec::new();
-    let mut char_index = 0;
-
-    for span in line.spans {
-        for ch in span.content.chars() {
-            let mut style = span.style;
-            if indices.binary_search(&char_index).is_ok() {
-                style = style.add_modifier(Modifier::REVERSED);
-                if is_active {
-                    style = style
-                        .add_modifier(Modifier::BOLD)
-                        .add_modifier(Modifier::UNDERLINED);
-                }
-            }
-            push_styled_char(&mut highlighted_spans, ch, style);
-            char_index += 1;
-        }
-    }
-
-    let mut highlighted = Line::from(highlighted_spans);
-    highlighted.style = line_style;
-    highlighted.alignment = alignment;
-    highlighted
-}
-
-fn draw_info_tab(
-    frame: &mut Frame,
-    app: &App,
-    request: &crate::models::WebhookRequest,
-    area: Rect,
-) {
-    let content_width = detail_content_width(area);
-    let label_width = detail_label_width(content_width, 18);
-    let value_width = detail_value_width(content_width, label_width);
-
-    let mut rows = vec![
-        info_table_row(
-            app,
-            0,
-            "Method",
-            Line::from(Span::styled(
-                request.method.clone(),
-                Style::default()
-                    .fg(colors::SUCCESS)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            value_width,
-        ),
-        info_table_row(
-            app,
-            1,
-            "URL",
-            Line::from(Span::styled(
-                request.url.clone(),
-                Style::default().fg(colors::TEXT),
-            )),
-            value_width,
-        ),
-        info_table_row(
-            app,
-            2,
-            "Remote IP",
-            Line::from(Span::styled(
-                request.remote_addr.clone(),
-                Style::default().fg(colors::TEXT),
-            )),
-            value_width,
-        ),
-        info_table_row(
-            app,
-            3,
-            "Timestamp",
-            Line::from(Span::styled(
-                request.created_at.clone(),
-                Style::default().fg(colors::TEXT),
-            )),
-            value_width,
-        ),
-        info_table_row(
-            app,
-            4,
-            "Content Length",
-            Line::from(Span::styled(
-                if app.detail_return_state == Some(crate::app::DetailReturnTarget::Tunneling) {
-                    app.detail_tunnel_request()
-                        .and_then(|r| r.body_size)
-                        .map_or_else(|| "Unknown".into(), |size| size.to_string())
-                } else {
-                    request.content_length.to_string()
-                },
-                Style::default().fg(colors::TEXT),
-            )),
-            value_width,
-        ),
-        info_table_row(
-            app,
-            5,
-            "Request ID",
-            Line::from(Span::styled(
-                request.id.clone(),
-                Style::default().fg(colors::MUTED),
-            )),
-            value_width,
-        ),
-    ];
-
-    if !app.forward_url_input.is_empty() {
-        rows.push(info_table_row(
-            app,
-            6,
-            "Last Forward URL",
-            Line::from(vec![
-                Span::styled(
-                    app.forward_url_input.clone(),
-                    Style::default().fg(colors::PRIMARY),
-                ),
-                Span::styled(" (press r to replay)", Style::default().fg(colors::MUTED)),
-            ]),
-            value_width,
-        ));
-    }
-
-    if let Some(feedback) = &app.status_message {
-        rows.push(info_table_row(
-            app,
-            rows.len(),
-            "Status",
-            Line::from(Span::styled(
-                format!("[{}] {}", feedback_label(feedback.kind), feedback.message),
-                Style::default()
-                    .fg(feedback_color(feedback.kind))
-                    .add_modifier(Modifier::BOLD),
-            )),
-            value_width,
-        ));
-    }
-
-    let info = Table::new(
-        rows,
-        [Constraint::Length(label_width as u16), Constraint::Min(1)],
-    )
-    .column_spacing(2)
-    .block(
-        Block::default()
-            .title(" Request Information ")
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(colors::PRIMARY)),
-    );
-
-    frame.render_widget(info, area);
-}
-
-fn info_table_row(
-    app: &App,
-    index: usize,
-    label: &'static str,
-    value: Line<'static>,
-    value_width: usize,
-) -> Row<'static> {
-    let target = DetailSearchTarget::Info(index);
-    let label = highlight_detail_search_match(
-        app,
-        target,
-        Line::from(Span::styled(
-            label,
-            Style::default()
-                .fg(colors::PRIMARY)
-                .add_modifier(Modifier::BOLD),
-        )),
-    );
-    let value = highlight_detail_search_match(app, target, value);
-    let value_lines = wrap_styled_line(value, value_width, 2);
-    let row_height = lines_to_height(value_lines.len());
-
-    Row::new(vec![Cell::from(label), Cell::from(Text::from(value_lines))]).height(row_height)
-}
-
-fn lines_to_height(line_count: usize) -> u16 {
-    line_count.min(u16::MAX as usize).max(1) as u16
-}
-
-fn draw_headers_tab(
-    frame: &mut Frame,
-    app: &App,
-    request: &crate::models::WebhookRequest,
-    area: Rect,
-) {
-    let headers = sorted_headers(&request.headers);
-    let lines = if app.detail_search_text().is_empty() {
-        format_header_lines(&headers, detail_content_width(area))
-    } else {
-        format_searchable_header_lines(
-            &headers,
-            detail_content_width(area),
-            app,
-            HeaderSearchScope::Request,
-        )
-    };
-    let title = format!("Headers ({})", headers.len());
-
+fn draw_document(frame: &mut Frame, app: &App, area: Rect) {
+    let doc = app.document(usize::from(area.width.saturating_sub(2)));
+    let warning = app
+        .history_warning
+        .then(|| format!("{} events skipped · ! in list", app.skipped_events));
     render_scrollable_lines(
         frame,
-        lines,
-        app.headers_scroll_offset,
-        &title,
-        colors::SECONDARY,
+        &doc.lines,
+        app.detail_scroll,
+        &doc.title,
+        warning,
+        doc.color,
         area,
     );
 }
 
-/// Render an empty/missing body placeholder.
-fn render_empty_body(frame: &mut Frame, title: &str, message: &str, area: Rect) {
-    let widget = Paragraph::new(message)
-        .style(Style::default().fg(colors::MUTED))
-        .alignment(Alignment::Center)
-        .block(
-            Block::default()
-                .title(title)
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(colors::MUTED)),
-        );
-    frame.render_widget(widget, area);
-}
-
-fn detail_content_width(area: Rect) -> usize {
-    area.width.saturating_sub(2).max(1) as usize
-}
-
+#[cfg(test)]
 fn format_header_lines(headers: &[(&String, &String)], width: usize) -> Vec<Line<'static>> {
-    format_header_lines_with_search(headers, width, None)
-}
-
-#[derive(Clone, Copy)]
-enum HeaderSearchScope {
-    Request,
-    Response,
-}
-
-fn format_searchable_header_lines(
-    headers: &[(&String, &String)],
-    width: usize,
-    app: &App,
-    scope: HeaderSearchScope,
-) -> Vec<Line<'static>> {
-    format_header_lines_with_search(headers, width, Some((app, scope)))
-}
-
-fn format_header_lines_with_search(
-    headers: &[(&String, &String)],
-    width: usize,
-    search: Option<(&App, HeaderSearchScope)>,
-) -> Vec<Line<'static>> {
-    if headers.is_empty() {
-        return vec![Line::from(Span::styled(
-            "(no headers)",
-            Style::default().fg(colors::MUTED),
-        ))];
-    }
-
-    let key_width = detail_label_width(width, 28);
-    let value_width = detail_value_width(width, key_width);
-    let mut lines = Vec::new();
-
-    for (index, (key, value)) in headers.iter().enumerate() {
-        let mut key_line = Line::from(Span::styled(
-            (*key).clone(),
-            Style::default()
-                .fg(colors::PRIMARY)
-                .add_modifier(Modifier::BOLD),
-        ));
-        let mut value_line = Line::from(Span::styled(
-            (*value).clone(),
-            Style::default().fg(colors::TEXT),
-        ));
-        if let Some((app, scope)) = search {
-            let target = match scope {
-                HeaderSearchScope::Request => DetailSearchTarget::RequestHeader(index),
-                HeaderSearchScope::Response => DetailSearchTarget::ResponseHeader(index),
-            };
-            key_line = highlight_detail_search_match(app, target, key_line);
-            value_line = highlight_detail_search_match(app, target, value_line);
-        }
-
-        let key_lines = wrap_styled_line(key_line, key_width, 0);
-        let value_lines = wrap_styled_line(value_line, value_width, 0);
-        let row_height = key_lines.len().max(value_lines.len());
-
-        for line_index in 0..row_height {
-            let key_line = key_lines
-                .get(line_index)
-                .cloned()
-                .unwrap_or_else(|| Line::from(""));
-            let value_line = value_lines
-                .get(line_index)
-                .cloned()
-                .unwrap_or_else(|| Line::from(""));
-            lines.push(two_column_line(
-                key_line,
-                key_width,
-                value_line,
-                value_width,
-            ));
-        }
-    }
-
-    lines
-}
-
-fn two_column_line(
-    left: Line<'static>,
-    left_width: usize,
-    right: Line<'static>,
-    right_width: usize,
-) -> Line<'static> {
-    let mut line = pad_line_to_width(left, left_width);
-    line.spans.push(Span::raw("  "));
-    line.spans
-        .extend(pad_line_to_width(right, right_width).spans);
-    line
-}
-
-fn pad_line_to_width(mut line: Line<'static>, width: usize) -> Line<'static> {
-    let padding = width.saturating_sub(line.width());
-    if padding > 0 {
-        line.spans.push(Span::raw(" ".repeat(padding)));
-    }
-    line
+    headers
+        .iter()
+        .flat_map(|(k, v)| {
+            crate::detail::field_lines(
+                Line::from((*k).clone()),
+                Line::from((*v).clone()),
+                width,
+                28,
+            )
+        })
+        .collect()
 }
 
 fn render_scrollable_lines(
     frame: &mut Frame,
-    lines: Vec<Line<'static>>,
+    lines: &[Line<'static>],
     scroll_offset: usize,
     title: &str,
+    bottom: Option<String>,
     border_color: Color,
     area: Rect,
 ) {
@@ -2019,24 +477,27 @@ fn render_scrollable_lines(
         lines[start_line..end_line].to_vec()
     };
 
+    let width = usize::from(area.width.saturating_sub(4));
     let block_title = if total_lines > viewport_lines {
-        format!(
-            " {} (lines {}-{}/{}) ",
-            title,
-            start_line + 1,
-            end_line,
-            total_lines
-        )
+        let numbers = format!("{}-{}/{}", start_line + 1, end_line, total_lines);
+        let full = format!("{title} (lines {numbers})");
+        if full.width() <= width {
+            full
+        } else {
+            let short = middle(title, width.saturating_sub(numbers.width() + 1));
+            format!("{short} {numbers}")
+        }
     } else {
-        format!(" {} ", title)
+        middle(title, width)
     };
 
-    let body = Paragraph::new(visible_lines).block(
-        Block::default()
-            .title(block_title)
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(border_color)),
-    );
+    let mut block = Block::bordered()
+        .title(format!(" {block_title} "))
+        .border_style(Style::default().fg(border_color));
+    if let Some(bottom) = bottom {
+        block = block.title_bottom(format!(" {} ", middle(&bottom, width)));
+    }
+    let body = Paragraph::new(visible_lines).block(block);
     frame.render_widget(body, area);
 
     if total_lines > viewport_lines && area.height > 2 {
@@ -2045,325 +506,10 @@ fn render_scrollable_lines(
             .end_symbol(None)
             .track_style(Style::default().fg(colors::MUTED))
             .thumb_style(Style::default().fg(border_color));
-        let mut scrollbar_state = ScrollbarState::new(total_lines).position(start_line);
+        let mut scrollbar_state = ScrollbarState::new(max_scroll + 1)
+            .viewport_content_length(viewport_lines)
+            .position(start_line);
         frame.render_stateful_widget(scrollbar, area, &mut scrollbar_state);
-    }
-}
-
-fn wrap_styled_lines(
-    lines: Vec<Line<'static>>,
-    width: usize,
-    continuation_indent: usize,
-) -> Vec<Line<'static>> {
-    lines
-        .into_iter()
-        .flat_map(|line| wrap_styled_line(line, width, continuation_indent))
-        .collect()
-}
-
-fn wrap_styled_line(
-    line: Line<'static>,
-    width: usize,
-    continuation_indent: usize,
-) -> Vec<Line<'static>> {
-    let width = width.max(1);
-    let indent = continuation_indent.min(width.saturating_sub(1));
-    let line_style = line.style;
-    let alignment = line.alignment;
-    let mut wrapped = Vec::new();
-    let mut current = Vec::new();
-    let mut current_width = 0;
-
-    for span in line.spans {
-        let span_style = span.style;
-        for ch in span.content.chars() {
-            let ch_width = char_display_width(ch);
-            if current_width > 0 && current_width + ch_width > width {
-                push_wrapped_line(&mut wrapped, &mut current, line_style, alignment);
-                current_width = 0;
-
-                if indent > 0 {
-                    current.push(Span::raw(" ".repeat(indent)));
-                    current_width = indent;
-                }
-            }
-
-            push_styled_char(&mut current, ch, span_style);
-            current_width += ch_width;
-        }
-    }
-
-    if !current.is_empty() || wrapped.is_empty() {
-        push_wrapped_line(&mut wrapped, &mut current, line_style, alignment);
-    }
-
-    wrapped
-}
-
-fn push_wrapped_line(
-    wrapped: &mut Vec<Line<'static>>,
-    current: &mut Vec<Span<'static>>,
-    style: Style,
-    alignment: Option<Alignment>,
-) {
-    let mut line = Line::from(std::mem::take(current));
-    line.style = style;
-    line.alignment = alignment;
-    wrapped.push(line);
-}
-
-fn push_styled_char(spans: &mut Vec<Span<'static>>, ch: char, style: Style) {
-    if let Some(last) = spans.last_mut()
-        && last.style == style
-    {
-        last.content.to_mut().push(ch);
-        return;
-    }
-
-    spans.push(Span::styled(ch.to_string(), style));
-}
-
-fn char_display_width(ch: char) -> usize {
-    let mut buffer = [0; 4];
-    let encoded: &str = ch.encode_utf8(&mut buffer);
-    Span::raw(encoded).width().max(1)
-}
-
-#[derive(Clone, Copy)]
-enum BodySearchScope {
-    Request,
-    Response,
-}
-
-struct HighlightedBodyOptions<'a> {
-    scroll_offset: usize,
-    section_title: &'a str,
-    border_color: Color,
-    app: &'a App,
-    scope: BodySearchScope,
-}
-
-/// Render a scrollable, syntax-highlighted body section.
-fn render_highlighted_body(
-    frame: &mut Frame,
-    content: &str,
-    area: Rect,
-    options: HighlightedBodyOptions<'_>,
-) {
-    let highlighted_lines = JsonHighlighter::highlight_json(content)
-        .into_iter()
-        .enumerate()
-        .map(|(index, line)| {
-            let target = match options.scope {
-                BodySearchScope::Request => DetailSearchTarget::RequestBody(index),
-                BodySearchScope::Response => DetailSearchTarget::ResponseBody(index),
-            };
-            highlight_detail_search_match(options.app, target, line)
-        })
-        .collect();
-    let wrapped_lines = wrap_styled_lines(highlighted_lines, detail_content_width(area), 2);
-
-    render_scrollable_lines(
-        frame,
-        wrapped_lines,
-        options.scroll_offset,
-        options.section_title,
-        options.border_color,
-        area,
-    );
-}
-
-fn draw_body_tab(
-    frame: &mut Frame,
-    app: &App,
-    request: &crate::models::WebhookRequest,
-    area: Rect,
-) {
-    let body_text = request.body.as_ref().or(request.body_preview.as_ref());
-
-    let Some(body_content) = body_text else {
-        let message = if app.detail_return_state == Some(crate::app::DetailReturnTarget::Tunneling)
-            && app
-                .detail_tunnel_request()
-                .is_none_or(|r| r.body_size != Some(0))
-        {
-            "No body saved. Use --capture-replay for new requests up to 64 KiB."
-        } else {
-            "(no body)"
-        };
-        render_empty_body(frame, " Body ", message, area);
-        return;
-    };
-
-    if body_content.is_empty() {
-        render_empty_body(frame, " Body ", "(empty body)", area);
-        return;
-    }
-
-    let source_suffix = if request.body.is_some() {
-        " (Full)"
-    } else {
-        " (Preview)"
-    };
-
-    let content_type =
-        if body_content.trim().starts_with('{') || body_content.trim().starts_with('[') {
-            " JSON"
-        } else {
-            ""
-        };
-
-    let title_extra = format!("{}{}", content_type, source_suffix);
-
-    render_highlighted_body(
-        frame,
-        body_content,
-        area,
-        HighlightedBodyOptions {
-            scroll_offset: app.body_scroll_offset,
-            section_title: &format!("Body{}", title_extra),
-            border_color: colors::SUCCESS,
-            app,
-            scope: BodySearchScope::Request,
-        },
-    );
-}
-
-fn draw_response_tab(frame: &mut Frame, app: &App, area: Rect) {
-    let Some(resp) = &app.selected_tunnel_response else {
-        let empty = Paragraph::new("(no response data)")
-            .style(Style::default().fg(colors::MUTED))
-            .alignment(Alignment::Center)
-            .block(
-                Block::default()
-                    .title(" Response ")
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(colors::MUTED)),
-            );
-        frame.render_widget(empty, area);
-        return;
-    };
-
-    // Three-section layout: status info, response headers, response body
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(5), // Status info
-            Constraint::Length(8), // Response headers
-            Constraint::Min(0),    // Response body
-        ])
-        .split(area);
-
-    // Section 1: Status info
-    let status_color = resp
-        .status
-        .map(colors::for_http_status)
-        .unwrap_or(colors::MUTED);
-
-    let mut status_lines = vec![
-        Line::from(vec![
-            Span::styled(
-                "STATUS    ",
-                Style::default()
-                    .fg(colors::PRIMARY)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                resp.status
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "Pending".to_string()),
-                Style::default()
-                    .fg(status_color)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                "Duration: ",
-                Style::default()
-                    .fg(colors::PRIMARY)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                resp.duration_ms
-                    .map(|d| format!("{}ms", d))
-                    .unwrap_or_else(|| "-".to_string()),
-                Style::default().fg(colors::TEXT),
-            ),
-        ]),
-    ];
-
-    if let Some(error) = &resp.error {
-        status_lines.push(Line::from(vec![
-            Span::styled(
-                "ERROR   ",
-                Style::default()
-                    .fg(colors::ERROR)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(error.clone(), Style::default().fg(colors::ERROR)),
-        ]));
-    }
-    let status_lines: Vec<_> = status_lines
-        .into_iter()
-        .enumerate()
-        .map(|(index, line)| {
-            highlight_detail_search_match(app, DetailSearchTarget::ResponseStatus(index), line)
-        })
-        .collect();
-
-    let status_info = Paragraph::new(status_lines).block(
-        Block::default()
-            .title(" Response Status ")
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(status_color)),
-    );
-    frame.render_widget(status_info, chunks[0]);
-
-    // Section 2: Response headers
-    let headers = sorted_headers(&resp.headers);
-    let header_lines = if app.detail_search_text().is_empty() {
-        format_header_lines(&headers, detail_content_width(chunks[1]))
-    } else {
-        format_searchable_header_lines(
-            &headers,
-            detail_content_width(chunks[1]),
-            app,
-            HeaderSearchScope::Response,
-        )
-    };
-    let headers_title = format!("Response Headers ({})", headers.len());
-    render_scrollable_lines(
-        frame,
-        header_lines,
-        app.response_headers_scroll_offset,
-        &headers_title,
-        colors::SECONDARY,
-        chunks[1],
-    );
-
-    // Section 3: Response body
-    match resp.body.as_deref() {
-        Some(body_content) if !body_content.is_empty() => {
-            render_highlighted_body(
-                frame,
-                body_content,
-                chunks[2],
-                HighlightedBodyOptions {
-                    scroll_offset: app.response_scroll_offset,
-                    section_title: "Response Body",
-                    border_color: colors::SUCCESS,
-                    app,
-                    scope: BodySearchScope::Response,
-                },
-            );
-        }
-        Some(_) => {
-            render_empty_body(frame, " Response Body ", "(empty response body)", chunks[2]);
-        }
-        None => {
-            render_empty_body(frame, " Response Body ", "(no response body)", chunks[2]);
-        }
     }
 }
 
@@ -2388,6 +534,9 @@ fn draw_error(frame: &mut Frame, app: &App, error_msg: &str, hint: Option<&str>,
         )));
     }
 
+    if let Some(target) = app.attempted_url() {
+        lines.push(Line::from(format!("Target  {target}")));
+    }
     let error = Paragraph::new(lines)
         .alignment(Alignment::Center)
         .wrap(Wrap { trim: true })
@@ -2400,7 +549,7 @@ fn draw_error(frame: &mut Frame, app: &App, error_msg: &str, hint: Option<&str>,
 
     frame.render_widget(error, chunks[0]);
 
-    let can_retry = app.selected_request.is_some() && app.is_valid_url(&app.forward_url_input);
+    let can_retry = app.attempted_url().is_some();
     let mut help_spans = Vec::new();
     if can_retry {
         help_spans.extend([
@@ -2436,711 +585,6 @@ fn draw_error(frame: &mut Frame, app: &App, error_msg: &str, hint: Option<&str>,
         .block(Block::default().borders(Borders::TOP));
 
     frame.render_widget(help, chunks[1]);
-}
-
-fn draw_forward_url_input(frame: &mut Frame, app: &App, area: Rect) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(5),
-            Constraint::Length(3),
-            Constraint::Min(0),
-        ])
-        .split(area);
-
-    // Show request summary
-    if let Some(request) = &app.selected_request {
-        let request_info = vec![Line::from(vec![
-            Span::styled(
-                "Forwarding Request: ",
-                Style::default()
-                    .fg(colors::PRIMARY)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                &request.method,
-                Style::default()
-                    .fg(colors::SUCCESS)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" from ", Style::default().fg(colors::TEXT)),
-            Span::styled(&request.remote_addr, Style::default().fg(colors::SECONDARY)),
-        ])];
-
-        let info = Paragraph::new(request_info).block(
-            Block::default()
-                .title(" Request to Forward ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(colors::PRIMARY)),
-        );
-
-        frame.render_widget(info, chunks[0]);
-    }
-
-    // URL input
-    let input_block = Block::default()
-        .title(" Enter Target URL ")
-        .borders(Borders::ALL)
-        .border_style(
-            if app.is_valid_url(&app.forward_url_input) || app.forward_url_input.is_empty() {
-                Style::default().fg(colors::SECONDARY)
-            } else {
-                Style::default().fg(colors::ERROR)
-            },
-        );
-
-    let input = Paragraph::new(format!("{}▎", app.forward_url_input))
-        .style(Style::default().fg(colors::TEXT))
-        .block(input_block);
-
-    frame.render_widget(input, chunks[1]);
-
-    // Help text
-    let validation = if app.forward_url_input.is_empty() {
-        (
-            "INFO",
-            "Enter an http:// or https:// target URL.",
-            colors::INFO,
-        )
-    } else if app.is_valid_url(&app.forward_url_input) {
-        ("OK", "Target URL is ready.", colors::SUCCESS)
-    } else {
-        (
-            "ERR",
-            "Target URL needs a host and an http:// or https:// scheme.",
-            colors::ERROR,
-        )
-    };
-
-    let help_text = vec![
-        Line::from(Span::styled(
-            format!("[{}] {}", validation.0, validation.1),
-            Style::default()
-                .fg(validation.2)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled(
-                "Enter",
-                Style::default()
-                    .fg(colors::SUCCESS)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(": Forward | ", Style::default().fg(colors::TEXT)),
-            Span::styled(
-                "Esc",
-                Style::default()
-                    .fg(colors::ERROR)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(": Cancel", Style::default().fg(colors::TEXT)),
-        ]),
-        Line::from(vec![
-            Span::styled("Example: ", Style::default().fg(colors::MUTED)),
-            Span::styled(
-                "https://your-server.com/webhook",
-                Style::default().fg(colors::PRIMARY),
-            ),
-        ]),
-    ];
-
-    let help = Paragraph::new(help_text)
-        .alignment(Alignment::Center)
-        .wrap(Wrap { trim: true });
-
-    frame.render_widget(help, chunks[2]);
-}
-
-fn draw_forwarding(frame: &mut Frame, app: &App, area: Rect) {
-    let spinner_chars = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
-    let spinner = spinner_chars[app.loading_frame % spinner_chars.len()];
-
-    let forwarding_text = format!("{} Forwarding request...", spinner);
-
-    let forwarding = Paragraph::new(forwarding_text)
-        .style(
-            Style::default()
-                .fg(colors::WARNING)
-                .add_modifier(Modifier::BOLD),
-        )
-        .alignment(Alignment::Center)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(colors::WARNING)),
-        );
-
-    frame.render_widget(forwarding, area);
-}
-
-fn draw_forward_result(frame: &mut Frame, app: &App, area: Rect) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage(30),
-            Constraint::Percentage(30),
-            Constraint::Percentage(30),
-            Constraint::Length(3),
-        ])
-        .split(area);
-
-    if let Some(result) = &app.forward_result {
-        // Status and timing info
-        let status_color = if result.success {
-            colors::SUCCESS
-        } else {
-            colors::ERROR
-        };
-        let status_text = if result.success {
-            format!(
-                "✓ SUCCESS - {} ({}ms)",
-                result
-                    .status_code
-                    .map(|s| s.to_string())
-                    .unwrap_or("N/A".to_string()),
-                result.duration_ms
-            )
-        } else {
-            format!("✗ FAILED ({}ms)", result.duration_ms)
-        };
-
-        let status_info = vec![
-            Line::from(vec![
-                Span::styled(
-                    "STATUS    ",
-                    Style::default()
-                        .fg(colors::PRIMARY)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    status_text,
-                    Style::default()
-                        .fg(status_color)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]),
-            Line::from(""),
-            Line::from(vec![
-                Span::styled(
-                    "TARGET    ",
-                    Style::default()
-                        .fg(colors::PRIMARY)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(&result.target_url, Style::default().fg(colors::SECONDARY)),
-            ]),
-        ];
-
-        let status = Paragraph::new(status_info).block(
-            Block::default()
-                .title(" Forward Result ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(status_color)),
-        );
-
-        frame.render_widget(status, chunks[0]);
-
-        // Response headers (if success)
-        if result.success && !result.headers.is_empty() {
-            let header_rows: Vec<Row> = result
-                .headers
-                .iter()
-                .take(5) // Limit to first 5 headers
-                .map(|(key, value)| {
-                    let value_display = truncate_table_value(value, 50);
-                    Row::new(vec![
-                        Cell::from(key.clone()).style(
-                            Style::default()
-                                .fg(colors::PRIMARY)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Cell::from(value_display).style(Style::default().fg(colors::TEXT)),
-                    ])
-                })
-                .collect();
-
-            let headers_table = Table::new(
-                header_rows,
-                [Constraint::Percentage(30), Constraint::Percentage(70)],
-            )
-            .block(
-                Block::default()
-                    .title(" Response Headers ")
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(colors::SUCCESS)),
-            );
-
-            frame.render_widget(headers_table, chunks[1]);
-        } else if !result.success {
-            // Show error message
-            let error_text = result.error_message.as_deref().unwrap_or("Unknown error");
-            let error = Paragraph::new(error_text)
-                .style(Style::default().fg(colors::ERROR))
-                .wrap(Wrap { trim: true })
-                .block(
-                    Block::default()
-                        .title(" Error Details ")
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(colors::ERROR)),
-                );
-
-            frame.render_widget(error, chunks[1]);
-        }
-
-        // Response body
-        let body_text = if result.success {
-            if result.body.is_empty() {
-                "(empty response)"
-            } else if result.body.chars().count() > 500 {
-                &format!(
-                    "{}\n\n[Truncated - showing first 500 characters]",
-                    truncate_table_value(&result.body, 500)
-                )
-            } else {
-                &result.body
-            }
-        } else {
-            "(no response body)"
-        };
-
-        let body = Paragraph::new(body_text)
-            .style(Style::default().fg(colors::TEXT))
-            .block(
-                Block::default()
-                    .title(" Response Body ")
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(colors::SUCCESS)),
-            )
-            .wrap(Wrap { trim: true });
-
-        frame.render_widget(body, chunks[2]);
-    }
-
-    // Help
-    let help = Paragraph::new(vec![Line::from(vec![
-        Span::styled(
-            "b/Esc",
-            Style::default()
-                .fg(colors::WARNING)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(": Back | ", Style::default().fg(colors::TEXT)),
-        Span::styled(
-            "q",
-            Style::default()
-                .fg(colors::ERROR)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(": Quit", Style::default().fg(colors::TEXT)),
-    ])])
-    .alignment(Alignment::Center)
-    .block(Block::default().borders(Borders::TOP));
-
-    frame.render_widget(help, chunks[3]);
-}
-
-fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
-    let popup_width = (area.width * percent_x / 100).max(1);
-    let x = area.x + (area.width.saturating_sub(popup_width)) / 2;
-    let y = area.y + (area.height.saturating_sub(height)) / 2;
-    Rect::new(x, y, popup_width, height.min(area.height))
-}
-
-fn tunnel_status_shortcuts(app: &App) -> (String, String) {
-    let filter_shortcut = if app.search_query.is_empty() {
-        "/ Filter"
-    } else {
-        "Esc Clear | / Filter"
-    };
-    let follow_shortcut = if app.is_tunnel_follow_pinned() {
-        " | Home Top"
-    } else {
-        ""
-    };
-    let view_shortcut = if app.tunnel_pinned_only {
-        "Tab All"
-    } else {
-        "Tab Pins"
-    };
-    let compact_filter_shortcut = if app.search_query.is_empty() {
-        "/ Filter"
-    } else {
-        "Esc Clear"
-    };
-
-    let shortcuts = format!(
-        "↑↓ Select | Enter Expand | {} | P Pin | A Actions{} | {} | Q Quit",
-        view_shortcut, follow_shortcut, filter_shortcut
-    );
-    let compact_shortcuts = format!(
-        "↑↓ | Enter Expand | A Menu | {} | Q Quit",
-        compact_filter_shortcut
-    );
-
-    (shortcuts, compact_shortcuts)
-}
-
-fn selected_visible_tunnel_request(app: &App) -> Option<&TunnelRequest> {
-    app.visible_tunnel_request_indices()
-        .get(app.tunnel_selected_index)
-        .and_then(|request_index| app.tunnel_requests.get(*request_index))
-}
-
-fn base_url_unavailable_reason(app: &App) -> Option<&'static str> {
-    app.tunnel_subdomain
-        .as_deref()
-        .map(str::trim)
-        .filter(|subdomain| !subdomain.is_empty())
-        .is_none()
-        .then_some("URL not ready")
-}
-
-fn draw_tunnel_actions(frame: &mut Frame, app: &App, area: Rect) {
-    let popup_area = centered_rect(40, 14, area);
-    frame.render_widget(ratatui::widgets::Clear, popup_area);
-
-    let selected_request = selected_visible_tunnel_request(app);
-    let selected = selected_request
-        .map(|request| {
-            format!(
-                "{}  {} {}",
-                tunnel_request_id_display(request),
-                request.method,
-                truncate_table_value(&tunnel_request_path(request), 44)
-            )
-        })
-        .unwrap_or_else(|| "No request selected".to_string());
-    let pin_label = selected_request
-        .map(|request| {
-            if request.pinned {
-                "Unpin request"
-            } else {
-                "Pin request"
-            }
-        })
-        .unwrap_or("Pin request");
-    let view_label = if app.tunnel_pinned_only {
-        "View all requests"
-    } else {
-        "View pinned only"
-    };
-    let no_request_reason = selected_request.is_none().then_some("no request");
-    let base_url_reason = base_url_unavailable_reason(app);
-    let request_url_reason = no_request_reason.or(base_url_reason);
-    let replay_reason = no_request_reason.or_else(|| {
-        selected_request
-            .filter(|req| req.replay_input.is_none())
-            .map(|_| "exact input unavailable")
-    });
-
-    let menu_text = vec![
-        Line::from(vec![
-            Span::styled("  ", Style::default()),
-            Span::styled(selected, Style::default().fg(colors::TEXT)),
-        ]),
-        Line::from(""),
-        tunnel_action_line("Tab", view_label, None),
-        tunnel_action_line("D", "Details", no_request_reason),
-        tunnel_action_line("P", pin_label, no_request_reason),
-        tunnel_action_line("R", "Replay", replay_reason),
-        tunnel_action_line("U", "Copy request URL", request_url_reason),
-        tunnel_action_line("I", "Copy request ID", no_request_reason),
-        tunnel_action_line("C", "Copy base URL", base_url_reason),
-        tunnel_action_line("Ctrl+R", "Reconnect tunnel", None),
-        Line::from(""),
-        Line::from(Span::styled(
-            "  Esc  Close",
-            Style::default().fg(colors::MUTED),
-        )),
-    ];
-
-    let popup = Paragraph::new(menu_text).block(
-        Block::default()
-            .title(" Actions ")
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(colors::PRIMARY)),
-    );
-
-    frame.render_widget(popup, popup_area);
-}
-
-fn tunnel_action_line(
-    shortcut: &'static str,
-    label: &'static str,
-    unavailable_reason: Option<&'static str>,
-) -> Line<'static> {
-    let shortcut_style = if unavailable_reason.is_some() {
-        Style::default().fg(colors::MUTED)
-    } else {
-        Style::default()
-            .fg(colors::SECONDARY)
-            .add_modifier(Modifier::BOLD)
-    };
-    let label_style = if unavailable_reason.is_some() {
-        Style::default().fg(colors::MUTED)
-    } else {
-        Style::default().fg(colors::TEXT)
-    };
-    let reason = unavailable_reason
-        .map(|reason| format!("  {}", reason))
-        .unwrap_or_default();
-
-    Line::from(vec![
-        Span::styled(format!("  {:<7}", shortcut), shortcut_style),
-        Span::styled(label, label_style),
-        Span::styled(reason, Style::default().fg(colors::MUTED)),
-    ])
-}
-
-fn draw_export_menu(frame: &mut Frame, app: &App, area: Rect) {
-    // Draw the request detail as background
-    draw_request_detail(frame, app, area);
-
-    // Overlay the export popup
-    let popup_area = centered_rect(30, 7, area);
-
-    // Clear the popup area
-    frame.render_widget(ratatui::widgets::Clear, popup_area);
-
-    let menu_text = vec![
-        Line::from(""),
-        Line::from(vec![
-            Span::styled(
-                "  1/c  ",
-                Style::default()
-                    .fg(colors::SECONDARY)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("cURL command", Style::default().fg(colors::TEXT)),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                "  2/j  ",
-                Style::default()
-                    .fg(colors::SECONDARY)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("JSON export", Style::default().fg(colors::TEXT)),
-        ]),
-        Line::from(""),
-        Line::from(Span::styled(
-            "  Esc  Cancel",
-            Style::default().fg(colors::MUTED),
-        )),
-    ];
-
-    let popup = Paragraph::new(menu_text).block(
-        Block::default()
-            .title(" Export Request ")
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(colors::PRIMARY)),
-    );
-
-    frame.render_widget(popup, popup_area);
-}
-
-fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect) {
-    let chunks = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Min(0),     // Status and shortcuts
-            Constraint::Length(16), // API auth status
-        ])
-        .split(area);
-
-    let (status_text, shortcuts, compact_shortcuts) = match &app.state {
-        AppState::ShowRequestDetail => {
-            if app.detail_search_active {
-                let match_status = match app.detail_search_progress() {
-                    Some((current, total)) if total > 0 => {
-                        let kind = if app.detail_search_is_fuzzy() {
-                            "fuzzy"
-                        } else {
-                            "exact"
-                        };
-                        format!("Match {current} of {total} ({kind})")
-                    }
-                    Some(_) => "No matches".to_string(),
-                    None => "Type to find".to_string(),
-                };
-                (
-                    format!("Find /{}▎", app.detail_search_text()),
-                    format!("{match_status} | Enter Done | Esc Cancel"),
-                    Some(format!("{match_status} | Enter Done | Esc Cancel")),
-                )
-            } else {
-                let replay =
-                    if app.selected_request.is_some() && app.is_valid_url(&app.forward_url_input) {
-                        " | R Replay"
-                    } else {
-                        ""
-                    };
-                let tunnel =
-                    app.detail_return_state == Some(crate::app::DetailReturnTarget::Tunneling);
-                let replayable = tunnel
-                    && app
-                        .detail_tunnel_request()
-                        .is_some_and(|r| r.replay_input.is_some());
-                let (actions, compact) = if replayable {
-                    ("R Replay locally".to_string(), "R Replay")
-                } else if tunnel {
-                    ("Replay unavailable".to_string(), "No replay")
-                } else {
-                    (format!("F Forward{replay} | E Export"), "F Forward")
-                };
-                if let Some((current, total)) = app.detail_search_progress() {
-                    if total == 0 {
-                        (
-                            "No matches".to_string(),
-                            format!(
-                                "/ Edit | Esc Clear | Tab Tabs | ↑↓ Scroll | {actions} | B Back | Q Quit"
-                            ),
-                            Some(format!(
-                                "/ Edit | Esc Clear | Tab | ↑↓ | {compact} | B Back | Q Quit"
-                            )),
-                        )
-                    } else {
-                        let kind = if app.detail_search_is_fuzzy() {
-                            "fuzzy"
-                        } else {
-                            "exact"
-                        };
-                        (
-                            format!("Match {current} of {total}"),
-                            format!(
-                                "{kind} | n/N Next/Prev | / Edit | Esc Clear | Tab Tabs | ↑↓ Scroll | {actions} | B Back | Q Quit"
-                            ),
-                            Some(format!(
-                                "{kind} | n/N | / Edit | Esc Clear | Tab | ↑↓ | {compact} | B Back | Q Quit"
-                            )),
-                        )
-                    }
-                } else {
-                    (
-                        "Request".to_string(),
-                        format!("Tab Tabs | ↑↓ Scroll | / Find | {actions} | B Back | Q Quit"),
-                        Some(format!("Tab | ↑↓ | / Find | {compact} | B Back | Q Quit")),
-                    )
-                }
-            }
-        }
-        AppState::InputForwardUrl => (
-            "Forward".to_string(),
-            "Enter Send | Esc Cancel".to_string(),
-            None,
-        ),
-        AppState::ForwardingRequest => {
-            let spinner_chars = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
-            let spinner = spinner_chars[app.loading_frame % spinner_chars.len()];
-            (
-                format!("{} Forwarding", spinner),
-                "Please wait".to_string(),
-                None,
-            )
-        }
-        AppState::ForwardResult => (
-            "Forward result".to_string(),
-            "B Back | Q Quit".to_string(),
-            None,
-        ),
-        AppState::ExportMenu => (
-            "Export".to_string(),
-            "1 cURL | 2 JSON | Esc Cancel".to_string(),
-            None,
-        ),
-        AppState::Listening => {
-            let retained = app.listening_requests.len();
-            let total = app.listening_stats.total_requests;
-            let count = if total > retained as u64 {
-                format!("{retained}/{total}")
-            } else {
-                retained.to_string()
-            };
-            (
-                format!("Listen ({count})"),
-                "↑↓ Select | Enter Details | / Search | Q Quit".to_string(),
-                Some("↑↓ | Enter Details | / Search | Q Quit".to_string()),
-            )
-        }
-        AppState::Tunneling => {
-            let total_requests = app.tunnel_requests.len();
-            let (shortcuts, compact_shortcuts) = tunnel_status_shortcuts(app);
-
-            (
-                format!("Tunnel ({})", total_requests),
-                shortcuts,
-                Some(compact_shortcuts),
-            )
-        }
-        AppState::Error { .. } => {
-            let shortcuts =
-                if app.selected_request.is_some() && app.is_valid_url(&app.forward_url_input) {
-                    "R Retry | B/Esc Back | Q Quit"
-                } else {
-                    "B/Esc Back | Q Quit"
-                };
-            ("Error".to_string(), shortcuts.to_string(), None)
-        }
-    };
-
-    let search_has_focus =
-        matches!(app.state, AppState::ShowRequestDetail) && app.detail_search_active;
-    let (status_text, status_color) = if let Some(feedback) = &app.status_message
-        && !search_has_focus
-    {
-        (
-            format!("{} {}", feedback_label(feedback.kind), feedback.message),
-            feedback_color(feedback.kind),
-        )
-    } else {
-        (status_text, colors::SECONDARY)
-    };
-
-    let full_status_width = status_text.chars().count() + 2 + shortcuts.chars().count();
-    let shortcuts = if full_status_width <= usize::from(chunks[0].width) {
-        shortcuts
-    } else {
-        compact_shortcuts.unwrap_or(shortcuts)
-    };
-
-    let status_spans = vec![
-        Span::styled(
-            status_text,
-            Style::default()
-                .fg(status_color)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("  "),
-        Span::styled(shortcuts, Style::default().fg(colors::MUTED)),
-    ];
-
-    let status_paragraph = Paragraph::new(Line::from(status_spans)).alignment(Alignment::Left);
-
-    frame.render_widget(status_paragraph, chunks[0]);
-
-    let connection_status = if crate::credentials::env_access_token().is_some()
-        || (app.config.access_token.is_some() && app.config.is_token_valid())
-    {
-        Span::styled(
-            "API connected",
-            Style::default()
-                .fg(colors::SUCCESS)
-                .add_modifier(Modifier::BOLD),
-        )
-    } else {
-        Span::styled(
-            "not signed in",
-            Style::default()
-                .fg(colors::ERROR)
-                .add_modifier(Modifier::BOLD),
-        )
-    };
-
-    let connection_paragraph =
-        Paragraph::new(Line::from(vec![connection_status])).alignment(Alignment::Center);
-
-    frame.render_widget(connection_paragraph, chunks[1]);
 }
 
 #[cfg(test)]
@@ -3193,6 +637,148 @@ mod tests {
         }
     }
 
+    fn press(app: &mut App, key: KeyCode) {
+        app.handle_key_event(KeyEvent::new(key, KeyModifiers::NONE))
+            .unwrap();
+    }
+
+    #[test]
+    fn nul_bytes_disable_shell_export_without_disabling_http_or_json() {
+        let mut app = App::with_config(valid_test_config());
+        app.state = AppState::ExportMenu;
+        app.listening_target = "http://localhost:3000".into();
+        let mut request = make_detail_request();
+        request.body = Some("a\0b".into());
+        request.content_length = 3;
+        assert_eq!(request.replay_body().unwrap(), "a\0b");
+        assert!(app.listener_curl(&request).is_err());
+        let json: serde_json::Value =
+            serde_json::from_str(&App::generate_json_export(&request).unwrap()).unwrap();
+        assert_eq!(json["body"], "a\0b");
+        app.selected_request = Some(request);
+        for (width, height) in [(40, 12), (80, 24)] {
+            let frame = render_app_to_text(&app, width, height);
+            assert!(
+                frame.contains("Off · NUL byte in body") && frame.contains("2 JSON"),
+                "{frame}"
+            );
+            assert!(!frame.contains("1 cURL"), "{frame}");
+        }
+    }
+
+    #[test]
+    fn narrow_empty_views_never_advertise_partial_commands() {
+        let mut app = base_tunnel_app();
+        app.tunnel_subdomain = Some("orders.example.test".into());
+        let short = render_app_to_text(&app, 40, 12);
+        assert!(
+            short.contains("curl https://orders.example.test/test"),
+            "{short}"
+        );
+        app.tunnel_subdomain = Some("northwind-onboarding-previews.example.test".into());
+        let long = render_app_to_text(&app, 40, 12);
+        assert!(
+            long.contains("C Copy base URL") && !long.contains("curl "),
+            "{long}"
+        );
+    }
+
+    #[test]
+    fn narrow_history_keeps_method_route_and_full_id_available() {
+        let mut app = base_tunnel_app();
+        let id = "9f8e7d6c-5b4a-4c3d-8e2f-1a0b9c8d7e6f";
+        for (request_id, tail) in [
+            ("9f8e7d6c-5b4a-4c3d-8e2f-1a0b9c8d7e70", "deleted"),
+            (id, "created"),
+        ] {
+            let path = format!("/workspaces/team/orders/{tail}");
+            let mut r = tunnel_request_fixture(
+                request_id,
+                "OPTIONS",
+                &path,
+                Some(503),
+                Some(12_345),
+                "::1",
+            );
+            r.query_string = "region=east&include=items".repeat(12);
+            app.push_tunnel_request(r);
+        }
+        let list = render_app_to_text(&app, 40, 12);
+        for text in [
+            "OPTIONS",
+            "/created",
+            "/deleted",
+            "503",
+            "D details",
+            "Q Quit",
+        ] {
+            assert!(list.contains(text), "{list}");
+        }
+        press(&mut app, KeyCode::Char('d'));
+        app.set_viewport(40, 12);
+        let info = render_app_to_text(&app, 40, 12);
+        assert!(info.contains(id), "{info}");
+        apply_detail_search(&mut app, "Request ID", false);
+        assert!(render_app_to_text(&app, 40, 12).contains(id));
+    }
+
+    #[test]
+    fn end_stays_at_the_last_wrapped_row_on_resize_or_update() {
+        let mut app = base_tunnel_app();
+        let mut r = tunnel_request_fixture("req", "POST", "/test", Some(503), Some(12345), "::1");
+        r.query_string = format!("include={}INFO-END", "a".repeat(3500));
+        r.headers
+            .insert("z-last".into(), format!("{}HEADER-END", "界".repeat(1700)));
+        r.body = Some(format!("{}\nBODY-END", "payload\n".repeat(100)));
+        r.response_body = Some(format!("{}\nRESPONSE-END", "denied\n".repeat(100)));
+        app.push_tunnel_request(r);
+        press(&mut app, KeyCode::Char('d'));
+        for target in ["INFO-END", "HEADER-END", "BODY-END", "RESPONSE-END"] {
+            app.available_update = None;
+            app.set_viewport(80, 24);
+            press(&mut app, KeyCode::End);
+            for (w, h, banner) in [
+                (80, 24, false),
+                (40, 12, false),
+                (40, 12, true),
+                (60, 18, false),
+                (120, 36, true),
+            ] {
+                app.available_update = banner.then(|| "1.99.0".into());
+                app.set_viewport(w, h);
+                let text = render_app_to_text(&app, w, h);
+                let total = app.document(usize::from(w - 4)).lines.len();
+                assert!(
+                    text.contains(&format!("-{total}/{total}")),
+                    "{target} at {w}×{h}: {text}"
+                );
+                assert!(
+                    text.replace(['│', '║', '█', ' ', '\n'], "")
+                        .contains(target),
+                    "{target} at {w}×{h}: {text}"
+                );
+            }
+            press(&mut app, KeyCode::Tab);
+        }
+    }
+
+    #[test]
+    fn resize_hint_and_animation_only_appear_when_relevant() {
+        let app = base_tunnel_app();
+        for (w, h) in [(1, 1), (3, 2), (39, 24), (120, 11), (40, 12), (80, 24)] {
+            let text = render_app_to_text(&app, w, h);
+            assert!(!app.logo_visible.get());
+            if (16..40).contains(&w) || (w >= 40 && h < 12) {
+                assert!(text.contains("Resize to 40×12"));
+            }
+        }
+        render_app_to_text(&app, 120, 60);
+        assert!(app.logo_visible.get());
+        let app = app_with_tunnel_rows();
+        render_app_to_text(&app, 120, 60);
+        assert!(!app.logo_visible.get());
+    }
+
     fn render_tunnel_80x24_to_buffer() -> Buffer {
         render_app_to_buffer(&app_with_tunnel_rows(), 80, 24)
     }
@@ -3226,11 +812,8 @@ mod tests {
             path: "/test".to_string(),
             received_at,
             status,
-            completed_at: duration_ms.map(|duration_ms| {
-                received_at
-                    .checked_add(Duration::from_millis(duration_ms))
-                    .unwrap_or(received_at)
-            }),
+            captured_at: chrono::DateTime::from_timestamp(1735689600, 0).unwrap(),
+            duration_ms,
             error: error.map(str::to_string),
             headers: HashMap::new(),
             body: None,
@@ -3261,7 +844,7 @@ mod tests {
                     format!("sha256={}", "a1b2c3d4e5f6".repeat(8)),
                 ),
             ]),
-            content_length: 10_354,
+            content_length: 78,
             method: "POST".to_string(),
             url: "/webhooks/github/push?installation_id=1001947732&delivery=1c07ce58-51df-11f1-902c-ae6ef7f4b5d5".to_string(),
             path: Some("/webhooks/github/push".to_string()),
@@ -3403,13 +986,174 @@ mod tests {
         app
     }
 
+    fn invoice_history() -> App {
+        let mut a = base_tunnel_app();
+        a.set_viewport(120, 32);
+        for (i, (method, path, status, ms)) in [
+            ("POST", "/webhooks/stripe/invoice.paid", 200, 62),
+            ("GET", "/health", 200, 4),
+            ("POST", "/webhooks/stripe/invoice.paid", 503, 1202),
+            ("POST", "/webhooks/stripe/charge.succeeded", 202, 37),
+            ("POST", "/webhooks/stripe/invoice.paid", 503, 1240),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("req-{:04}", i + 1);
+            let mut r =
+                tunnel_request_fixture(&id, method, path, Some(status), Some(ms), "192.0.2.15");
+            r.captured_at = chrono::DateTime::from_timestamp(1735689600 + i as i64 * 4, 0).unwrap();
+            if status == 503 {
+                r.response_headers = Some(HashMap::from([
+                    ("content-type".into(), "application/json".into()),
+                    ("retry-after".into(), "60".into()),
+                    ("x-request-id".into(), id.clone()),
+                ]));
+                r.response_body = Some(format!(
+                    r#"{{"error":"billing_queue_unavailable","message":"Invoice queue is full","request_id":"{id}","retry_after":60}}"#
+                ));
+                r.response_body_size = r.response_body.as_ref().map(|body| body.len() as u64);
+            }
+            a.tunnel_stats.total += 1;
+            a.tunnel_stats.record_response(status, ms);
+            a.push_tunnel_request(r);
+        }
+        press(&mut a, KeyCode::Enter);
+        a
+    }
+
+    #[test]
+    fn tunnel_split_inspector_120x32_snapshot() {
+        let a = invoice_history();
+        let snapshot = render_app_to_text(&a, 120, 32);
+        insta::assert_snapshot!(snapshot);
+    }
+
+    #[test]
+    fn split_renders_only_the_selected_response_as_traffic_advances() {
+        let mut a = invoice_history();
+        press(&mut a, KeyCode::Char(']'));
+        let text = render_app_to_text(&a, 120, 32);
+        assert!(
+            text.contains("1202 ms") && text.contains(r#""request_id": "req-0003""#),
+            "{text}"
+        );
+        press(&mut a, KeyCode::Char(']'));
+        let text = render_app_to_text(&a, 120, 32);
+        assert!(
+            text.contains("200 OK") && text.contains("62 ms") && !text.contains("Invoice queue"),
+            "{text}"
+        );
+        let mut next = make_tunnel_request(None, None, None);
+        next.request_id = "waiting".into();
+        a.push_tunnel_request(next);
+        assert!(render_app_to_text(&a, 120, 32).contains("62 ms"));
+        press(&mut a, KeyCode::Home);
+        press(&mut a, KeyCode::Enter);
+        assert!(render_app_to_text(&a, 120, 32).contains("Waiting for the local response"));
+        a.update_tunnel_request("waiting", |r| {
+            r.status = Some(422);
+            r.duration_ms = Some(19);
+            r.response_body = Some("Missing customer".into());
+        });
+        let text = render_app_to_text(&a, 120, 32);
+        assert!(
+            text.contains("422") && text.contains("Missing customer") && text.contains("19 ms"),
+            "{text}"
+        );
+        a.update_tunnel_request("req-0005", |r| r.response_body = Some("stale".into()));
+        assert!(!render_app_to_text(&a, 120, 32).contains("stale"));
+    }
+
+    #[test]
+    fn short_full_details_keep_status_and_duration_after_resize() {
+        let mut a = invoice_history();
+        press(&mut a, KeyCode::Char('d'));
+        for (w, h) in [(120, 32), (60, 12), (80, 17), (120, 18)] {
+            a.set_viewport(w, h);
+            let text = render_app_to_text(&a, w, h);
+            assert!(text.contains("503") && text.contains("1240 ms"), "{text}");
+        }
+    }
+
+    #[test]
+    fn split_resize_and_overflow_never_hide_the_action_target() {
+        let mut a = invoice_history();
+        a.monochrome = true;
+        a.available_update = Some("1.99.0".into());
+        a.history_warning = true;
+        a.skipped_events = 4;
+        a.update_tunnel_request("req-0005", |r| {
+            r.response_body = Some(format!("{}TAIL", "東京🌍\\n".repeat(9000)));
+            r.response_headers = Some(
+                (0..400)
+                    .map(|i| (format!("x-name-{i}"), "🚅".repeat(100)))
+                    .collect(),
+            );
+        });
+        for (w, h) in [(120, 20), (119, 32), (40, 12), (144, 36), (120, 32)] {
+            a.set_viewport(w, h);
+            let buffer = render_app_to_buffer(&a, w, h);
+            assert!(
+                buffer
+                    .content()
+                    .iter()
+                    .all(|cell| cell.fg == Color::Reset && cell.bg == Color::Reset)
+            );
+            let text = render_app_to_text(&a, w, h);
+            assert!(text.contains("▸") && text.contains("4 skipped"), "{text}");
+            assert_eq!(text.contains("│  Same route"), a.split_open(), "{text}");
+            assert!(!text.contains("TAIL"));
+            if w >= 120 && h >= 32 {
+                assert!(
+                    text.contains("Raw preview") && text.contains("D Full details"),
+                    "{text}"
+                );
+            }
+        }
+        press(&mut a, KeyCode::Char('d'));
+        press(&mut a, KeyCode::End);
+        let full = render_app_to_text(&a, 120, 32);
+        assert!(full.contains("TAIL"), "{full}");
+    }
+
+    #[test]
+    fn live_grid_keeps_sixteen_rows_at_eighty_columns_and_stable_cells_per_tick() {
+        let mut a = base_tunnel_app();
+        a.set_viewport(80, 24);
+        for i in 0..50 {
+            a.push_tunnel_request(tunnel_request_fixture(
+                &format!("r-{i}"),
+                "POST",
+                "/check",
+                Some(202),
+                Some(25),
+                "127.0.0.1",
+            ));
+        }
+        let text = render_app_to_text(&a, 80, 24);
+        assert_eq!(text.matches("/check").count(), 16, "{text}");
+        let before = render_app_to_buffer(&a, 80, 24);
+        for r in &mut a.tunnel_requests {
+            r.received_at -= Duration::from_secs(30);
+        }
+        a.tunnel_connected_at = a.tunnel_connected_at.map(|t| t - Duration::from_secs(1));
+        let after = render_app_to_buffer(&a, 80, 24);
+        let changed = before
+            .content()
+            .iter()
+            .zip(after.content())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(changed, 1);
+    }
+
     #[test]
     fn tunnel_actions_menu_snapshot() {
         let mut app = App::with_config(valid_test_config());
         app.state = AppState::Tunneling;
         app.tunnel_subdomain = Some("snap.hook.events".to_string());
         app.tunnel_connected = true;
-        app.tunnel_actions_open = true;
         app.tunnel_stats.total = 1;
         app.tunnel_stats.record_response(200, 42);
 
@@ -3427,6 +1171,7 @@ mod tests {
         request.response_body_size = Some(11);
         app.push_tunnel_request(request);
 
+        app.tunnel_actions_open = true;
         let snapshot = render_app_to_text(&app, 120, 28);
 
         insta::assert_snapshot!(snapshot);
@@ -3499,7 +1244,9 @@ mod tests {
     fn tunneling_shortcuts_remain_complete_at_80_columns() {
         let rendered = render_tunnel_80x24_to_text();
 
-        assert!(rendered.contains("A Menu | / Filter | Q Quit"));
+        for action in ["A Menu", "/ Filter", "? Help", "Q Quit"] {
+            assert!(rendered.contains(action), "{rendered}");
+        }
     }
 
     #[test]
@@ -3608,6 +1355,38 @@ mod tests {
     }
 
     #[test]
+    fn moving_between_hits_reuses_wrapped_lines_and_moves_the_underline() {
+        let mut app = App::with_config(valid_test_config());
+        app.state = AppState::ShowRequestDetail;
+        app.current_tab = 2;
+        app.set_viewport(40, 12);
+        let mut request = make_detail_request();
+        request.body = Some(format!("hit one\n{}hit two", "text\n".repeat(60)));
+        app.selected_request = Some(request);
+        apply_detail_search(&mut app, "hit", false);
+        let storage = app.document(36).lines.as_ptr();
+        for (key, index, visible) in [('n', 61, "hit two"), ('N', 0, "hit one")] {
+            press(&mut app, KeyCode::Char(key));
+            assert!(render_app_to_text(&app, 40, 12).contains(visible));
+            let doc = app.document(36);
+            assert_eq!(storage, doc.lines.as_ptr());
+            assert_eq!(doc.active_row, Some(index));
+            let underlined = doc
+                .lines
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| {
+                    l.spans
+                        .iter()
+                        .any(|s| s.style.add_modifier.contains(Modifier::UNDERLINED))
+                })
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>();
+            assert_eq!(underlined, [index]);
+        }
+    }
+
+    #[test]
     fn request_detail_find_scrolls_to_a_wrapped_header_at_80_columns() {
         let mut app = App::with_config(valid_test_config());
         app.state = AppState::ShowRequestDetail;
@@ -3618,7 +1397,7 @@ mod tests {
             .chain([("z-needle".to_string(), "target".to_string())])
             .collect();
         app.selected_request = Some(request);
-        app.set_detail_content_width(76);
+        app.set_viewport(80, 24);
         apply_detail_search(&mut app, "needle", false);
 
         let rendered = render_app_to_text(&app, 80, 24);
@@ -3875,9 +1654,7 @@ mod tests {
 
         let rendered = render_app_to_text(&app, 80, 20);
 
-        assert!(
-            rendered.contains("[ERR] Target URL needs a host and an http:// or https:// scheme.")
-        );
+        assert!(rendered.contains("[ERR] Target scheme must be http or https"));
     }
 
     #[test]
@@ -3899,7 +1676,7 @@ mod tests {
             hint: Some("Check the local service, then press r to retry".to_string()),
         };
         app.selected_request = Some(make_detail_request());
-        app.forward_url_input = "http://localhost:3000/webhook".to_string();
+        app.seed_forward_attempt("http://localhost:3000/webhook");
 
         let snapshot = render_app_to_text(&app, 90, 18);
 
@@ -3914,7 +1691,7 @@ mod tests {
             hint: Some("Check the local service, then retry".to_string()),
         };
         app.selected_request = Some(make_detail_request());
-        app.forward_url_input = "http://localhost:3000/webhook".to_string();
+        app.seed_forward_attempt("http://localhost:3000/webhook");
 
         let rendered = render_app_to_text(&app, 80, 18);
 
@@ -3950,16 +1727,35 @@ mod tests {
 
         assert_eq!(
             tunnel_metadata_summary(Some(&headers), Some(5)),
-            "1 header | type text/plain | body 5b"
+            "1 header · text · 5b"
         );
     }
 
     #[test]
-    fn format_preview_body_pretty_prints_json() {
-        let preview = format_preview_body(r#"{"name":"Ada","ok":true}"#);
-
-        assert!(preview.contains("\n  \"name\""));
-        assert!(preview.contains("\n  \"ok\""));
+    fn inline_preview_shows_real_fields_even_on_the_shortest_screen() {
+        let mut a = invoice_history();
+        for (width, height) in [(40, 12), (60, 18), (80, 24), (119, 32)] {
+            a.set_viewport(width, height);
+            let text = render_app_to_text(&a, width, height);
+            assert!(text.contains("Request · 2 headers · JSON · 68b"), "{text}");
+            assert!(text.contains("Response · 3 headers · JSON"), "{text}");
+            assert!(
+                text.contains("billing_queue_unavailable") && text.contains("production"),
+                "{text}"
+            );
+        }
+        a.available_update = Some("1.99.0".into());
+        a.set_viewport(40, 12);
+        let text = render_app_to_text(&a, 40, 12);
+        assert!(text.contains("billing_queue_unavailable"), "{text}");
+        a.history_warning = true;
+        a.search_query = "status:503".into();
+        a.set_viewport(120, 20);
+        let text = render_app_to_text(&a, 120, 20);
+        assert!(
+            a.split_open() && text.contains("billing_queue_unavailable"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -4052,13 +1848,21 @@ mod tests {
     }
 
     #[test]
-    fn preview_body_lines_reports_hidden_lines() {
-        let lines: Vec<String> = preview_body_lines(Some(r#"{"name":"Ada","ok":true}"#), 1)
-            .into_iter()
-            .map(String::from)
-            .collect();
-
-        assert_eq!(lines.last().map(String::as_str), Some("... 3 more lines"));
+    fn preview_body_lines_mark_hidden_fields_without_losing_the_first_value() {
+        let body = r#"[{"name":"Ada","ok":true}]"#;
+        let (lines, more) = preview_body_lines(body, 1);
+        assert!(more);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].to_string(), r#""name": "Ada" …"#);
+        let (lines, more) = preview_body_lines(body, 2);
+        assert!(!more);
+        assert_eq!(lines[1].to_string(), r#""ok": true"#);
+        for text in ["{}", "[]", "first\nsecond"] {
+            assert_eq!(
+                preview_body_lines(text, 1).0[0].to_string(),
+                text.lines().next().unwrap()
+            );
+        }
     }
 
     #[test]
@@ -4070,8 +1874,8 @@ mod tests {
     }
 
     #[test]
-    fn compact_tunnel_request_id_uses_stable_prefix() {
-        assert_eq!(compact_tunnel_request_id("abcdef123456"), "abcdef");
+    fn compact_tunnel_request_id_keeps_distinct_ends() {
+        assert_eq!(compact_tunnel_request_id("abcdef123456"), "abcd…456");
         assert_eq!(compact_tunnel_request_id("abc"), "abc");
         assert_eq!(compact_tunnel_request_id(""), "--");
     }
@@ -4080,54 +1884,32 @@ mod tests {
     fn tunnel_request_id_display_marks_pinned_requests() {
         let mut request = make_tunnel_request(Some(200), None, Some(10));
 
-        assert_eq!(tunnel_request_id_display(&request), "abcdef");
+        assert_eq!(tunnel_request_id_display(&request), "abcd…456");
 
         request.pinned = true;
-        assert_eq!(tunnel_request_id_display(&request), "*abcdef");
+        assert_eq!(tunnel_request_id_display(&request), "*abcd…456");
     }
 
     #[test]
-    fn tunnel_request_tone_classifies_status_and_errors() {
-        assert_eq!(
-            tunnel_request_tone(&make_tunnel_request(Some(204), None, Some(10))),
-            TunnelRequestTone::Success
-        );
-        assert_eq!(
-            tunnel_request_tone(&make_tunnel_request(Some(404), None, Some(10))),
-            TunnelRequestTone::ClientError
-        );
-        assert_eq!(
-            tunnel_request_tone(&make_tunnel_request(Some(502), None, Some(10))),
-            TunnelRequestTone::ServerError
-        );
-        assert_eq!(
-            tunnel_request_tone(&make_tunnel_request(None, Some("connection refused"), None)),
-            TunnelRequestTone::Failed
-        );
-        assert_eq!(
-            tunnel_request_tone(&make_tunnel_request(None, None, None)),
-            TunnelRequestTone::Pending
-        );
+    fn status_emphasizes_failures_and_leaves_success_neutral() {
+        for (code, failed, label, style) in [
+            (Some(204), false, "204", PLAIN),
+            (Some(302), false, "302", LINK),
+            (Some(404), false, "404", ACCENT),
+            (Some(502), false, "502", ALERT),
+            (None, true, "Failed", ALERT),
+            (None, false, "Pending", LINK),
+        ] {
+            assert_eq!(history::outcome(code, failed), (label.to_owned(), style));
+        }
     }
 
     #[test]
     fn request_duration_color_marks_slow_requests() {
-        assert_eq!(
-            request_duration_color(&make_tunnel_request(Some(200), None, Some(40))),
-            colors::MUTED
-        );
-        assert_eq!(
-            request_duration_color(&make_tunnel_request(Some(200), None, Some(400))),
-            colors::SECONDARY
-        );
-        assert_eq!(
-            request_duration_color(&make_tunnel_request(Some(200), None, Some(1_400))),
-            colors::WARNING
-        );
-        assert_eq!(
-            request_duration_color(&make_tunnel_request(None, None, None)),
-            colors::WARNING
-        );
+        assert_eq!(request_duration_color(Some(40)), colors::MUTED);
+        assert_eq!(request_duration_color(Some(400)), colors::SECONDARY);
+        assert_eq!(request_duration_color(Some(1_400)), colors::WARNING);
+        assert_eq!(request_duration_color(None), colors::WARNING);
     }
 
     #[test]
@@ -4165,7 +1947,8 @@ mod tests {
             path: "/search".to_string(),
             received_at: std::time::Instant::now(),
             status: None,
-            completed_at: None,
+            captured_at: chrono::Utc::now(),
+            duration_ms: None,
             error: None,
             headers: HashMap::new(),
             body: None,
@@ -4175,7 +1958,10 @@ mod tests {
             pinned: false,
         };
 
-        assert_eq!(tunnel_request_path(&request), "/search?q=test");
+        assert_eq!(
+            history::path_label(&request.path, &request.query_string, 40),
+            "/search?q=test"
+        );
     }
 
     #[test]
@@ -4227,7 +2013,7 @@ mod audit_findings {
     /// 500 panicked the TUI. Truncation now counts characters.
     #[test]
     fn forward_result_renders_multibyte_bodies_without_panicking() {
-        let mut app = App::new().expect("app");
+        let mut app = App::with_config(Default::default());
         app.state = AppState::ForwardResult;
         app.forward_result = Some(ForwardResponse {
             success: true,
@@ -4245,8 +2031,7 @@ mod audit_findings {
             .draw(|frame| draw(frame, &app))
             .expect("rendering a forward result must not panic");
 
-        // A body longer than the 500-character preview exercises the
-        // truncation branch itself with multi-byte characters.
+        // The entire retained preview should remain scrollable, even beyond 500 characters.
         app.forward_result.as_mut().expect("forward result").body = "é".repeat(600);
         terminal
             .draw(|frame| draw(frame, &app))
@@ -4258,9 +2043,7 @@ mod audit_findings {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(
-            rendered.contains("Truncated"),
-            "long body should render the truncation notice"
-        );
+        assert!(rendered.contains("Preview"));
+        assert_eq!(rendered.matches('é').count(), 600);
     }
 }

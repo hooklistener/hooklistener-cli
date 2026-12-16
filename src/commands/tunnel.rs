@@ -25,20 +25,39 @@ use crate::render::{
     print_json, print_json_line, print_status, sanitize_terminal, sanitize_terminal_display,
 };
 use crate::tui::{
-    restore_terminal, run_app, run_tunnel_forwarder_connection, setup_terminal,
-    spawn_tunnel_forwarder_manager,
+    run_app, run_tunnel_forwarder_connection, setup_terminal, spawn_tunnel_forwarder_manager,
 };
 use crate::tunnel::TunnelEvent;
-use crate::{api, config, errors, logo, output, target_policy, tunnel};
+use crate::{api, config, errors, output, target_policy, tunnel};
+
+fn parse_tunnel_port(value: &str) -> std::result::Result<u16, String> {
+    if let Ok(port @ 1..) = value.parse::<u16>() {
+        return Ok(port);
+    }
+    if value.len() <= 16 && value.chars().all(|c| c.is_ascii_alphabetic()) {
+        let closest = [
+            "start", "prepare", "list", "status", "capture", "attempt", "stop", "detach", "events",
+        ]
+        .into_iter()
+        .map(|name| (strsim::damerau_levenshtein(value, name), name))
+        .min();
+        if let Some((0..=2, suggestion)) = closest {
+            return Err(format!(
+                "Unknown tunnel command '{value}'. Did you mean '{suggestion}'?"
+            ));
+        }
+    }
+    Err("Expected a port between 1 and 65535. See 'hooklistener tunnel --help'.".into())
+}
 
 #[derive(Args, Clone, Default)]
 pub struct LocalTargetArgs {
     /// Local port to forward requests to [default: 3000]
-    #[arg(short, long)]
+    #[arg(short, long, value_parser = clap::value_parser!(u16).range(1..))]
     pub port: Option<u16>,
 
     /// Shorthand for --port
-    #[arg(value_name = "PORT", conflicts_with = "port")]
+    #[arg(value_name = "PORT", conflicts_with = "port", value_parser = parse_tunnel_port)]
     positional_port: Option<u16>,
 
     /// Local HTTP(S) URL with an optional base path, instead of host and port
@@ -57,7 +76,7 @@ pub struct LocalTargetArgs {
     #[arg(long)]
     allow_non_loopback: bool,
 
-    /// Keep exact inputs up to 64 KiB in interactive memory for manual replay
+    /// Keep exact inputs up to 64 KiB for replay. Active sessions require a TUI without --json
     #[arg(long)]
     capture_replay: bool,
 }
@@ -93,9 +112,10 @@ impl LocalTargetArgs {
         if (self.target_url.is_some() && action.has_host_or_port())
             || (action.target_url.is_some() && self.has_host_or_port())
         {
-            return Err(anyhow!(
-                "Use either --target URL or a host and port across the entire command."
-            ));
+            return Err(errors::UsageError(
+                "Use either --target URL or a host and port across the entire command.".into(),
+            )
+            .into());
         }
         Ok(Self {
             target_url: action.target_url.or(self.target_url),
@@ -114,12 +134,28 @@ impl LocalTargetArgs {
 }
 
 impl TunnelTargetArgs {
+    fn lifecycle_org(self, leaf: Option<String>) -> Result<Option<String>> {
+        if self.local.has_host_or_port()
+            || self.local.target_url.is_some()
+            || self.local.check
+            || self.local.allow_non_loopback
+            || self.local.capture_replay
+            || self.slug.is_some()
+            || self.ephemeral
+            || self.no_replay_buffered
+        {
+            return Err(errors::UsageError("Target, port, slug, check and replay options only apply to tunnel activation, start or prepare.".into()).into());
+        }
+        Ok(leaf.or(self.org))
+    }
+
     pub fn merge(self, action: Self) -> Result<Self> {
         let ephemeral = self.ephemeral || action.ephemeral;
         if ephemeral && (self.slug.is_some() || action.slug.is_some()) {
-            return Err(anyhow!(
-                "Use either --slug or --ephemeral across the entire command."
-            ));
+            return Err(errors::UsageError(
+                "Use either --slug or --ephemeral across the entire command.".into(),
+            )
+            .into());
         }
         Ok(Self {
             ephemeral,
@@ -165,7 +201,7 @@ pub struct TunnelTarget {
 pub enum TunnelAction {
     /// Validate authentication, schema compatibility, and the activation plan without connecting
     Prepare(TunnelTargetArgs),
-    /// Prepare and activate a relay (the default when no subcommand is given)
+    /// Activate a relay (the default). --json streams JSON Lines
     #[command(alias = "activate")]
     Start(TunnelTargetArgs),
     /// List tunnel sessions
@@ -189,7 +225,7 @@ pub enum TunnelAction {
         #[arg(short = 'o', long, value_name = "ORG_ID")]
         org: Option<String>,
     },
-    /// List lifecycle events, optionally following new ones
+    /// List lifecycle events. --json emits one line per event plus a cursor receipt
     Events {
         /// Resume after this cursor from an earlier events receipt
         #[arg(long, value_name = "CURSOR")]
@@ -407,7 +443,7 @@ async fn load_tunnel_context(
             } else {
                 "--help".into()
             };
-            anyhow!("No organization selected. Run 'hooklistener login' or try 'hooklistener anon tunnel {args}' for a temporary URL without signing in.")
+            anyhow!("No access token found. Run hooklistener login, then org list and org use <id>. For a temporary URL try hooklistener anon tunnel {args}.")
         } else {
             err
         }
@@ -556,7 +592,7 @@ pub async fn run_tunnel_lifecycle_command(
                 print_json_line(&receipt)
             } else {
                 print_status(OutputStatus::Ok, "TUNNEL PREPARED");
-                println!();
+                outln!();
                 print_field("TARGET", sanitize_terminal_display(&local_target_url));
                 print_field(
                     "LOCAL TCP",
@@ -597,7 +633,7 @@ pub async fn run_tunnel_lifecycle_command(
             }
         }
         Some(TunnelAction::List { limit, status, org }) => {
-            let context = tunnel_lifecycle_context(org).await?;
+            let context = tunnel_lifecycle_context(default_target.lifecycle_org(org)?).await?;
             let sessions = context
                 .client
                 .list_tunnel_sessions(limit, status.as_deref())
@@ -617,7 +653,7 @@ pub async fn run_tunnel_lifecycle_command(
             }
         }
         Some(TunnelAction::Status { session_id, org }) => {
-            let context = tunnel_lifecycle_context(org).await?;
+            let context = tunnel_lifecycle_context(default_target.lifecycle_org(org)?).await?;
             let session = context.client.get_tunnel_session(&session_id).await?;
             print_tunnel_lifecycle_resource(
                 json,
@@ -629,7 +665,7 @@ pub async fn run_tunnel_lifecycle_command(
             )
         }
         Some(TunnelAction::Capture { capture_id, org }) => {
-            let context = tunnel_lifecycle_context(org).await?;
+            let context = tunnel_lifecycle_context(default_target.lifecycle_org(org)?).await?;
             let capture = context.client.get_tunnel_capture(&capture_id).await?;
             print_tunnel_lifecycle_resource(
                 json,
@@ -641,7 +677,7 @@ pub async fn run_tunnel_lifecycle_command(
             )
         }
         Some(TunnelAction::Attempt { attempt_id, org }) => {
-            let context = tunnel_lifecycle_context(org).await?;
+            let context = tunnel_lifecycle_context(default_target.lifecycle_org(org)?).await?;
             let attempt = context.client.get_tunnel_attempt(&attempt_id).await?;
             if !json {
                 print_tunnel_attempt(&attempt);
@@ -661,7 +697,7 @@ pub async fn run_tunnel_lifecycle_command(
             reason,
             org,
         }) => {
-            let context = tunnel_lifecycle_context(org).await?;
+            let context = tunnel_lifecycle_context(default_target.lifecycle_org(org)?).await?;
             let session = context
                 .client
                 .stop_tunnel_session(&session_id, reason.as_deref())
@@ -680,7 +716,7 @@ pub async fn run_tunnel_lifecycle_command(
             reason,
             org,
         }) => {
-            let context = tunnel_lifecycle_context(org).await?;
+            let context = tunnel_lifecycle_context(default_target.lifecycle_org(org)?).await?;
             let session = context
                 .client
                 .detach_tunnel_session(&session_id, reason.as_deref())
@@ -707,7 +743,7 @@ pub async fn run_tunnel_lifecycle_command(
             let interval_ms =
                 resolve_millis_flag(Some(interval), interval_ms, "interval-ms", "interval")
                     .unwrap_or(MILLIS_PER_SECOND);
-            let context = tunnel_lifecycle_context(org).await?;
+            let context = tunnel_lifecycle_context(default_target.lifecycle_org(org)?).await?;
             run_tunnel_lifecycle_events(
                 &context,
                 TunnelEventOptions {
@@ -731,9 +767,11 @@ pub async fn run_tunnel_activation(
     update_handle: &mut Option<JoinHandle<Option<String>>>,
 ) -> Result<()> {
     if json && target.capture_replay {
-        return Err(anyhow!(
-            "--capture-replay requires the interactive terminal"
-        ));
+        return Err(errors::UnsupportedOutput(
+            "Manual replay requires the interactive terminal. Drop --json or --capture-replay."
+                .into(),
+        )
+        .into());
     }
     let target_policy = target.policy().await?;
     let plan = target_policy.plan();
@@ -755,8 +793,8 @@ pub async fn run_tunnel_activation(
         )
         .await
     } else {
-        let mut terminal = setup_terminal()?;
         let mut app = App::new()?;
+        let mut session = setup_terminal()?;
         app.monochrome = !output::styles_enabled();
         app.state = AppState::Tunneling;
         app.tunnel_target_url = target_policy.display_url();
@@ -778,16 +816,15 @@ pub async fn run_tunnel_activation(
             None,
         );
         let result = run_app(
-            &mut terminal,
+            &mut session.terminal,
             &mut app,
             event_rx,
             Some(reconnect_tx),
             Some(event_tx),
-            Some(logo::spawn_logo_animation()),
             update_handle,
         )
         .await;
-        restore_terminal(&mut terminal)?;
+        drop(session);
         result
     }
 }
@@ -802,9 +839,11 @@ pub async fn run_anonymous_tunnel_activation(
 ) -> Result<()> {
     let capture_replay = local.capture_replay;
     if json && capture_replay {
-        return Err(anyhow!(
-            "--capture-replay requires the interactive terminal"
-        ));
+        return Err(errors::UnsupportedOutput(
+            "Manual replay requires the interactive terminal. Drop --json or --capture-replay."
+                .into(),
+        )
+        .into());
     }
     let target = TunnelTargetArgs {
         local,
@@ -859,7 +898,7 @@ pub async fn run_anonymous_tunnel_activation(
         print_json_line(&receipt)?;
     } else {
         print_status(OutputStatus::Ok, "GUEST URL RESERVED · CONNECTING");
-        println!();
+        outln!();
         let route_id = sanitize_terminal(&created.id, TerminalTextLayout::Inline);
         print_field("ROUTE", &route_id);
         print_field(
@@ -870,7 +909,7 @@ pub async fn run_anonymous_tunnel_activation(
             "EXPIRES AT",
             sanitize_terminal(&created.expires_at, TerminalTextLayout::Inline).dim(),
         );
-        println!();
+        outln!();
         print_field("KEEP URL", format!("hooklistener anon claim {route_id}"));
         print_field(
             "CLAIM",
@@ -902,8 +941,8 @@ pub async fn run_anonymous_tunnel_activation(
         )
         .await
     } else {
-        let mut terminal = setup_terminal()?;
         let mut app = App::new()?;
+        let mut session = setup_terminal()?;
         app.monochrome = !output::styles_enabled();
         app.state = AppState::Tunneling;
         app.tunnel_target_url = target_policy.display_url();
@@ -930,16 +969,15 @@ pub async fn run_anonymous_tunnel_activation(
             anonymous_route,
         );
         let result = run_app(
-            &mut terminal,
+            &mut session.terminal,
             &mut app,
             event_rx,
             Some(reconnect_tx),
             Some(event_tx),
-            Some(logo::spawn_logo_animation()),
             update_handle,
         )
         .await;
-        restore_terminal(&mut terminal)?;
+        drop(session);
         result
     }
 }
@@ -1036,7 +1074,7 @@ pub fn print_tunnel_lifecycle_resource<T: serde::Serialize>(
             OutputStatus::Ok,
             &format!("TUNNEL {}", operation.to_uppercase()),
         );
-        println!();
+        outln!();
         print_field(
             "RESOURCE",
             sanitize_terminal(&resource_uri, TerminalTextLayout::Inline),
@@ -1052,6 +1090,7 @@ pub fn print_tunnel_lifecycle_resource<T: serde::Serialize>(
 fn print_tunnel_attempt(attempt: &api::TunnelAttemptResource) {
     let (style, summary) = match (attempt.status.as_str(), attempt.response_status) {
         ("completed", Some(200..=299)) => (OutputStatus::Ok, "RESPONSE RECEIVED"),
+        ("completed", Some(300..=399)) => (OutputStatus::Info, "REDIRECT"),
         ("completed", Some(400..=599)) => (OutputStatus::Warn, "HTTP ERROR"),
         ("completed", Some(_)) => (OutputStatus::Info, "RESPONSE RECEIVED"),
         ("completed", None) => (
@@ -1121,7 +1160,7 @@ pub fn print_tunnel_sessions(sessions: &[api::TunnelSessionResource], organizati
             sanitize_terminal_display(&session.updated_at),
         ]);
     }
-    println!("{table}");
+    outln!("{table}");
 }
 
 pub fn format_tunnel_lifecycle_event(event: &api::TunnelLifecycleEvent) -> String {
@@ -1167,7 +1206,8 @@ pub async fn run_tunnel_lifecycle_events(
             if json {
                 print_json_line(&tunnel_lifecycle_event_envelope(event))?;
             } else {
-                println!("{}", format_tunnel_lifecycle_event(event));
+                outln!("{}", format_tunnel_lifecycle_event(event));
+                crate::render::output_result()?;
             }
         }
 

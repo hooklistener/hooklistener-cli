@@ -48,8 +48,15 @@ pub fn forward_poll_path(forward_id: &str) -> String {
     format!("/api/v1/forwards/{forward_id}")
 }
 
-pub fn forward_poll_command(forward_id: &str) -> String {
-    format!("hooklistener endpoint show-forward {forward_id}")
+pub fn forward_poll_argv<'a>(forward_id: &'a str, org: &'a str) -> [&'a str; 6] {
+    [
+        "hooklistener",
+        "endpoint",
+        "show-forward",
+        forward_id,
+        "--org",
+        org,
+    ]
 }
 
 pub fn emitted_at() -> String {
@@ -424,8 +431,13 @@ pub fn listen_event_receipt(
             duration_ms,
         } => {
             let request_resource_uri = request_resource_uri(request_id);
-            let mut receipt =
-                listen_event_base("forward_succeeded", "succeeded", endpoint_slug, target_url);
+            let (event, outcome) = match status {
+                200..=299 => ("forward_succeeded", "succeeded"),
+                300..=399 => ("forward_redirected", "redirect"),
+                400..=599 => ("forward_http_error", "http_error"),
+                _ => ("forward_response", "response"),
+            };
+            let mut receipt = listen_event_base(event, outcome, endpoint_slug, target_url);
             receipt["request_id"] = serde_json::json!(request_id);
             receipt["resource_uri"] = serde_json::json!(&request_resource_uri);
             receipt["request_resource_uri"] = serde_json::json!(request_resource_uri);

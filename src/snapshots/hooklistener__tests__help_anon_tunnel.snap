@@ -2,7 +2,7 @@
 source: src/tests.rs
 expression: "render_help_snapshot(&[\"anon\", \"tunnel\"])"
 ---
-Expose a local HTTP server without signing in
+Expose a local HTTP server without signing in. --json streams JSON Lines
 
 Usage: hooklistener anon tunnel [OPTIONS] [PORT]
 
@@ -15,7 +15,8 @@ Options:
       --check               Test a TCP connection to the pinned local target before proceeding
       --host <HOST>         Local host to forward to [default: localhost]
       --allow-non-loopback  Allow a host that resolves outside loopback
-      --capture-replay      Keep exact inputs up to 64 KiB in interactive memory for manual replay
+      --capture-replay      Keep exact inputs up to 64 KiB for replay. Active sessions require a TUI
+                            without --json
       --save-claim          Save the claim locally and omit credentials from JSON (automatic in
                             interactive mode)
       --name <NAME>         Requested name, reserved only until expiry or claim
@@ -23,7 +24,7 @@ Options:
   -h, --help                Print help
 
 Global options:
-      --json               Output supported command responses or event streams as JSON
+      --json               Emit one JSON document, or one JSON object per line for live streams
       --color <COLOR>      Styling policy for human output [default: auto] [possible values: auto,
                            always, never]
       --yes                Confirm destructive commands without an interactive prompt

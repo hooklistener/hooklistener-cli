@@ -366,7 +366,7 @@ impl TunnelClient {
                                     .map(|(k, v)| (k.clone(), json_value_to_string(v)))
                                     .collect(),
                                 created_at: chrono::Utc::now().to_rfc3339(),
-                                body_preview: request.body.clone(),
+                                body_preview: None,
                                 body: request.body.clone(),
                             };
 
@@ -473,7 +473,7 @@ impl TunnelClient {
                 info!(
                     request_id = %request.id,
                     status = %status,
-                    "Request forwarded successfully"
+                    "Local handler returned an HTTP response"
                 );
 
                 let _ = self

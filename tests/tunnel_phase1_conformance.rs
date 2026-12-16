@@ -8,6 +8,9 @@ use tempfile::TempDir;
 #[path = "support/cases.rs"]
 mod cases;
 
+#[path = "support/ux.rs"]
+mod ux;
+
 const ACCESS_TOKEN: &str = "phase1-conformance-access-token";
 const ORGANIZATION_ID: &str = "phase1-conformance-organization";
 
@@ -67,6 +70,8 @@ impl TestHome {
             .args(["--color", "never", "--log-dir"])
             .arg(self.root.join("logs"))
             .args(args)
+            .env_remove("HOOKLISTENER_TOKEN")
+            .env_remove("HOOKLISTENER_ORG")
             .env("HOOKLISTENER_API_URL", api_url)
             .env("HOME", &self.root)
             .env("USERPROFILE", &self.root)

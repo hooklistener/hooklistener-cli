@@ -3,25 +3,26 @@ source: src/ui.rs
 expression: snapshot
 ---
 
- ┌ Tunnel Connection ──────────────────────────┐┌ Statistics ─────────────────┐
- │ENDPOINT  orders-prod-v7zd                   ││TOTAL    3                   │
- │TARGET    http://localhost:8080/webhook      ││SUCCESS  2                   │
- │STATUS    ● Connected                        ││FAILED   1                   │
- └─────────────────────────────────────────────┘└─────────────────────────────┘
- ┌ Live Requests ─────────────────────────────────────────────────────────────┐
- │  Time        Method      Path                               Details        │
- │                                                                            │
- │  Just now    POST        /webhooks/orders                   1 headers      │
- │> Just now    PATCH       /webhooks/billing/invoice          2 headers      │
- │  Just now    GET         /health                            1 headers      │
- │                                                                            │
- │                                                                            │
- │                                                                            │
- │                                                                            │
- │                                                                            │
- │                                                                            │
- │                                                                            │
- │                                                                            │
- │                                                                            │
- └────────────────────────────────────────────────────────────────────────────┘
- Listen (3)  ↑↓ Select | Enter Details | / Search | Q Quit       API connected
+  hooklistener  /  listen                                          ● connected
+  orders-prod-v7zd → http://localhost:8080/webhook
+
+    UTC       Status  Method  Path                               ms  ID
+    13:40:26  Pending POST    /webhooks/orders                    ·  req-…001
+  ▸ 13:40:26  Pending PATCH   /webhooks/billing/invoice           ·  req-…002
+    13:40:26  Pending GET     /health                             ·  req-…003
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  Total 3   2xx 2   Redirects 0   Failed 1                      2 / 3   Live ↓
+  ↑↓ Move  Enter Inspect  / Filter  End Live  ? Help  Q Quit

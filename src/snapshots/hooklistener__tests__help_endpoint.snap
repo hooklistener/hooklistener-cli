@@ -1,5 +1,5 @@
 ---
-source: src/main.rs
+source: src/tests.rs
 expression: "render_help_snapshot(&[\"endpoint\"])"
 ---
 Manage debug endpoints and their captured requests
@@ -24,7 +24,7 @@ Options:
   -h, --help  Print help
 
 Global options:
-      --json               Output supported command responses or event streams as JSON
+      --json               Emit one JSON document, or one JSON object per line for live streams
       --color <COLOR>      Styling policy for human output [default: auto] [possible values: auto,
                            always, never]
       --yes                Confirm destructive commands without an interactive prompt

@@ -32,19 +32,44 @@ pub fn env_access_token() -> Option<String> {
     env_value(ACCESS_TOKEN_ENV)
 }
 
-pub fn resolve_tunnel_org(cli_org: Option<String>, config: &config::Config) -> Option<String> {
+pub struct OrganizationScope {
+    pub id: Option<String>,
+    pub source: &'static str,
+}
+
+pub fn organization_scope(cli_org: Option<String>, config: &config::Config) -> OrganizationScope {
     resolve_org_from(cli_org, env_value(ORGANIZATION_ENV), config)
 }
 
-/// Organization precedence: `--org`, then `HOOKLISTENER_ORG`, then the saved default.
+pub fn resolve_tunnel_org(cli_org: Option<String>, config: &config::Config) -> Option<String> {
+    organization_scope(cli_org, config).id
+}
+
 pub fn resolve_org_from(
     cli_org: Option<String>,
     env_org: Option<String>,
     config: &config::Config,
-) -> Option<String> {
-    cli_org
-        .or(env_org)
-        .or_else(|| config.selected_organization_id.clone())
+) -> OrganizationScope {
+    let (id, source) = if let Some(id) = cli_org {
+        (Some(id), "--org")
+    } else if let Some(id) = env_org {
+        (Some(id), ORGANIZATION_ENV)
+    } else if let Some(id) = &config.selected_organization_id {
+        (Some(id.clone()), "config")
+    } else {
+        (None, "none")
+    };
+    OrganizationScope { id, source }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CredentialError {
+    #[error("No saved login or HOOKLISTENER_TOKEN found.")]
+    Missing,
+    #[error("Session expired. Sign in again with hooklistener login.")]
+    Expired,
+    #[error("Could not refresh the saved session. Check connectivity or sign in again.")]
+    Refresh(#[source] anyhow::Error),
 }
 
 pub const ACCESS_TOKEN_REFRESH_SKEW_SECONDS: i64 = 60;
@@ -160,24 +185,20 @@ pub async fn ensure_valid_token_with(
         return config
             .access_token
             .clone()
-            .ok_or_else(|| anyhow!("No access token found. Please run `hooklistener login`."));
+            .ok_or_else(|| CredentialError::Missing.into());
     }
 
     // 2. If refresh token is valid, try refreshing
     if config.refresh_token.is_some() && config.is_refresh_token_valid() {
         return refresh_access_token_from_config(config)
             .await
-            .map_err(|err| {
-                anyhow!(
-                    "Session expired. Please run `hooklistener login` to re-authenticate. ({err})"
-                )
-            });
+            .map_err(|error| CredentialError::Refresh(error).into());
     }
-
-    // 3. No valid tokens
-    Err(anyhow!(
-        "Session expired. Please run `hooklistener login` to re-authenticate."
-    ))
+    if config.access_token.is_none() && config.refresh_token.is_none() {
+        Err(CredentialError::Missing.into())
+    } else {
+        Err(CredentialError::Expired.into())
+    }
 }
 
 pub async fn refresh_access_token_from_config(config: &mut config::Config) -> Result<String> {
@@ -310,10 +331,22 @@ pub fn token_expiry_from_now(seconds: u64) -> Result<chrono::DateTime<Utc>> {
 }
 
 pub fn require_organization(cli_org: Option<String>, config: &config::Config) -> Result<String> {
-    resolve_tunnel_org(cli_org, config).ok_or_else(|| {
-        anyhow!(
-            "No organization selected. Use `hooklistener org use <organization-id>`, pass --org, or set HOOKLISTENER_ORG."
+    if cli_org.as_ref().is_some_and(|s| s.trim().is_empty()) {
+        return Err(crate::errors::UsageError(
+            "Provide a non-empty organization ID for --org.".into(),
         )
+        .into());
+    }
+    resolve_tunnel_org(cli_org, config).ok_or_else(|| {
+        if env_access_token().is_none() {
+            if config.access_token.is_none() && config.refresh_token.is_none() {
+                return CredentialError::Missing.into();
+            }
+            if !config.is_token_valid() && !config.is_refresh_token_valid() {
+                return CredentialError::Expired.into();
+            }
+        }
+        anyhow!("No organization selected. Run hooklistener org list to find your organization ID.")
     })
 }
 

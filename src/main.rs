@@ -1,3 +1,9 @@
+// Field and table renderers share the same fallible stdout handling as JSON.
+macro_rules! outln {
+    () => { $crate::render::line(format_args!("")) };
+    ($($arg:tt)*) => { $crate::render::line(format_args!($($arg)*)) };
+}
+
 mod api;
 mod app;
 mod auth;
@@ -5,7 +11,9 @@ mod cli;
 mod commands;
 mod config;
 mod credentials;
+mod detail;
 mod errors;
+mod history;
 mod logger;
 mod logo;
 mod models;
@@ -14,6 +22,7 @@ mod receipts;
 mod render;
 mod syntax;
 mod target_policy;
+mod text;
 mod theme;
 mod tui;
 mod tunnel;
@@ -21,8 +30,8 @@ mod tunnel_v3;
 mod ui;
 mod updater;
 
-use anyhow::{Result, anyhow};
-use clap::{CommandFactory, Parser};
+use anyhow::Result;
+use clap::Parser;
 use std::io;
 use std::time::Duration;
 
@@ -38,13 +47,34 @@ use render::{OutputStatus, output_field, print_json, print_status_block};
 
 #[tokio::main]
 async fn main() {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error)
+            if error.use_stderr()
+                && std::env::args_os()
+                    .skip(1)
+                    .take_while(|arg| arg != "--")
+                    .any(|arg| arg == "--json") =>
+        {
+            let usage = errors::UsageError(error.render().to_string().trim().to_owned());
+            display_error(&usage.into(), true);
+            std::process::exit(2);
+        }
+        Err(error) => error.exit(),
+    };
     api::configure_server_url_security(cli.allow_insecure_dev_server);
     output::configure(cli.color, cli.json);
     let json = cli.json;
 
-    if let Err(err) = run(cli).await {
-        display_error(&err, json);
+    if let Err(err) = run(cli).await.and_then(|_| render::output_result()) {
+        if let Some(output) = err.downcast_ref::<render::OutputError>() {
+            if output.0.kind() == io::ErrorKind::BrokenPipe {
+                return;
+            }
+            display_error(&err, false);
+        } else {
+            display_error(&err, json);
+        }
         std::process::exit(command_exit_code(&err));
     }
 }
@@ -62,34 +92,68 @@ async fn run(cli: Cli) -> Result<()> {
     } = cli;
 
     let Some(command) = command else {
-        Cli::command().print_help()?;
-        println!();
+        if json {
+            return Err(errors::UsageError(
+                "Choose a command for --json. Run hooklistener --help to list commands.".into(),
+            )
+            .into());
+        }
+        outln!(
+            "{}",
+            render::start_guide(usize::from(output::terminal_width()))
+        );
         return Ok(());
     };
 
-    if json
-        && matches!(
-            &command,
-            Commands::Login { .. } | Commands::Completions { .. }
-        )
-    {
-        return Err(anyhow!(
-            "This command does not support --json. Run it without --json."
-        ));
+    if json {
+        let message = match command {
+            Commands::Login { .. } => {
+                Some("Login uses a device code. Run hooklistener login without --json.")
+            }
+            Commands::Completions { .. } => Some("Completions print a shell script. Omit --json."),
+            _ => None,
+        };
+        if let Some(message) = message {
+            return Err(errors::UnsupportedOutput(message.into()).into());
+        }
+    }
+
+    // Clap can resolve inherited global flags after validating leaf conflicts.
+    let ids_only = matches!(
+        &command,
+        Commands::Endpoint {
+            action: commands::endpoint::EndpointAction::List { ids: true, .. }
+        } | Commands::Org {
+            action: commands::org::OrgAction::List { ids: true }
+        }
+    );
+    if json && ids_only {
+        return Err(
+            errors::UsageError("Choose either --ids or --json for list output.".into()).into(),
+        );
     }
 
     // Spawn a background version check for eligible commands.
-    let mut update_handle =
-        if !json && !matches!(command, Commands::Update | Commands::Completions { .. }) {
-            config::Config::load()
-                .ok()
-                .and_then(|cfg| updater::spawn_version_check(&cfg))
-        } else {
-            None
-        };
+    let mut update_handle = if !json
+        && !ids_only
+        && !matches!(
+            command,
+            Commands::Update
+                | Commands::Completions { .. }
+                | Commands::Inbox {
+                    action: commands::inbox::InboxAction::Wait { code: true, .. }
+                        | commands::inbox::InboxAction::Wait { link: true, .. }
+                }
+        ) {
+        config::Config::load()
+            .ok()
+            .and_then(|cfg| updater::spawn_version_check(&cfg))
+    } else {
+        None
+    };
 
     match command {
-        Commands::Login { force } => {
+        Commands::Login { force, copy } => {
             let log_config = LogConfig {
                 level: log_level.as_str().to_string(),
                 output_to_stdout: log_stdout,
@@ -99,7 +163,7 @@ async fn run(cli: Cli) -> Result<()> {
                 ..Default::default()
             };
             let _logger = Logger::new(log_config)?;
-            run_login_flow(force).await?;
+            run_login_flow(force, copy).await?;
         }
         Commands::Listen {
             endpoint_slug,

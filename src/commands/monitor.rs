@@ -11,7 +11,7 @@ use crate::output::Stylize;
 use crate::render::{
     OutputStatus, TerminalTextLayout, new_table, output_field, print_context, print_empty_state,
     print_field, print_json, print_pagination, print_status, print_status_block, sanitize_terminal,
-    sanitize_terminal_display, status_code_label, truncate_terminal_inline, value_or_dash,
+    sanitize_terminal_display, status_code_label, value_or_dash,
 };
 use crate::{api, config};
 
@@ -240,7 +240,7 @@ pub async fn execute(action: MonitorAction, json: bool, yes: bool) -> Result<Con
                 }))?;
             } else {
                 print_status(OutputStatus::Ok, "UPTIME MONITOR CREATED");
-                println!();
+                outln!();
                 print_monitor_detail(&monitor);
                 print_field(
                     "ORGANIZATION",
@@ -341,7 +341,7 @@ pub async fn execute(action: MonitorAction, json: bool, yes: bool) -> Result<Con
                 }))?;
             } else {
                 print_status(OutputStatus::Ok, "MONITOR UPDATED");
-                println!();
+                outln!();
                 print_monitor_detail(&monitor);
                 print_field(
                     "ORGANIZATION",
@@ -457,30 +457,31 @@ pub fn print_monitors(monitors: &[api::UptimeMonitor]) {
         return;
     }
 
-    let mut table = new_table(&["ID", "Status", "Method", "Int", "URL", "Name"]);
+    let mut table = crate::render::RecordLayout::Monitors.table();
     for m in monitors {
         let status = monitor_status_label(m.current_status.as_deref());
         let interval = m
             .check_interval
             .map(|i| format!("{}m", i))
             .unwrap_or_default();
-        let url_display = truncate_terminal_inline(&m.url, 24);
-        let sanitized_name = sanitize_terminal(&m.name, TerminalTextLayout::Inline);
-        let name = if m.enabled {
-            sanitized_name.into_owned()
+        let url_display = sanitize_terminal_display(&m.url);
+        let name = sanitize_terminal(&m.name, TerminalTextLayout::Inline).into_owned();
+        let status = sanitize_terminal_display(status);
+        let status = if m.enabled {
+            status
         } else {
-            format!("{sanitized_name} (disabled)")
+            format!("disabled · {status}")
         };
         table.add_row(vec![
             sanitize_terminal_display(&m.id),
-            sanitize_terminal_display(status),
+            status,
             sanitize_terminal_display(m.method.to_uppercase()),
             interval,
             url_display,
             name,
         ]);
     }
-    println!("{table}");
+    outln!("{table}");
 }
 
 pub fn print_monitor_detail(m: &api::UptimeMonitor) {
@@ -574,14 +575,14 @@ pub fn print_uptime_checks(response: &api::UptimeChecksResponse) {
             .avg_response_time_ms
             .map(|ms| format!("{:.0}ms", ms))
             .unwrap_or_else(|| "-".to_string());
-        println!(
+        outln!(
             "{} {}  {} {}",
             "UPTIME".bold(),
             uptime,
             "AVG RESPONSE".bold(),
             avg_rt
         );
-        println!();
+        outln!();
     }
 
     if response.data.is_empty() {
@@ -612,7 +613,7 @@ pub fn print_uptime_checks(response: &api::UptimeChecksResponse) {
                 sanitize_terminal_display(error),
             ]);
         }
-        println!("{table}");
+        outln!("{table}");
     }
 
     print_pagination(&response.pagination);

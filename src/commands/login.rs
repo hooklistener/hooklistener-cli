@@ -7,7 +7,7 @@ use crossterm::{
     execute,
     terminal::{Clear, ClearType},
 };
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::time::Duration;
 use tokio::time::sleep;
 
@@ -49,13 +49,13 @@ pub async fn logout(json: bool) -> Result<()> {
 
 pub const SESSION_TOKEN_VALIDITY_DAYS: i64 = 60;
 
-pub async fn run_login_flow(force_reauth: bool) -> Result<()> {
-    let mut config = config::Config::load()?;
+pub async fn run_login_flow(force_reauth: bool, copy: bool) -> Result<()> {
+    let config = config::Config::load()?;
 
     if config.is_token_valid() && !force_reauth {
-        println!();
+        outln!();
         print_status(OutputStatus::Ok, "AUTHENTICATED");
-        println!();
+        outln!();
         print_field(
             "ACTION",
             format!(
@@ -70,15 +70,12 @@ pub async fn run_login_flow(force_reauth: bool) -> Result<()> {
                 "hooklistener login --force".bold()
             ),
         );
-        println!();
+        outln!();
         return Ok(());
     }
 
-    if force_reauth {
-        config.clear_token();
-        config.save()?;
-    }
-
+    // Keep the current login usable until the replacement is authorized.
+    let interactive = io::stdout().is_terminal();
     let mut device_flow = auth::DeviceCodeFlow::new(api::default_base_url()?)?;
 
     let user_code = device_flow.initiate_device_flow().await?;
@@ -87,34 +84,52 @@ pub async fn run_login_flow(force_reauth: bool) -> Result<()> {
         .unwrap_or_else(|| user_code.clone());
     let portal_url = device_portal_url();
 
-    let clipboard_ok = arboard::Clipboard::new()
-        .and_then(|mut cb| cb.set_text(&display_code))
-        .is_ok();
+    let clipboard_ok = copy
+        && interactive
+        && arboard::Clipboard::new()
+            .and_then(|mut cb| cb.set_text(&display_code))
+            .is_ok();
 
-    println!("\n{}\n", "HOOKLISTENER LOGIN".bold());
+    outln!("\n{}\n", "HOOKLISTENER LOGIN".bold());
     print_field(
         "OPEN",
         sanitize_terminal(&portal_url, TerminalTextLayout::Inline).underlined(),
     );
-    print!(
-        "{} {}",
+    let copied = if clipboard_ok {
+        " (copied to clipboard)"
+    } else if copy && interactive {
+        " (clipboard unavailable)"
+    } else {
+        ""
+    };
+    outln!(
+        "{} {}{copied}",
         output_label("CODE").bold(),
         sanitize_terminal(&display_code, TerminalTextLayout::Inline).bold()
     );
-    if clipboard_ok {
-        print!(" {}", "(copied to clipboard)".dim());
+    if !interactive {
+        outln!("Waiting for approval…");
     }
-    println!("\n");
+    crate::render::output_result()?;
 
     let spinner_chars = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
     let mut spinner_idx: usize = 0;
     let mut stdout = io::stdout();
 
     loop {
-        // Poll the API
+        if device_flow.time_remaining() == Some(ChronoDuration::zero()) {
+            if interactive {
+                execute!(stdout, MoveToColumn(0), Clear(ClearType::CurrentLine))?;
+            }
+            return Err(anyhow!(
+                "Device code expired before authorization completed. Please run `hooklistener login` again."
+            ));
+        }
         match device_flow.poll_for_authorization().await {
             Ok(Some(token_response)) => {
-                execute!(stdout, MoveToColumn(0), Clear(ClearType::CurrentLine))?;
+                if interactive {
+                    execute!(stdout, MoveToColumn(0), Clear(ClearType::CurrentLine))?;
+                }
                 let access_expires_at = match token_response.expires_in {
                     Some(secs) => token_expiry_from_now(secs)?,
                     None => Utc::now() + ChronoDuration::days(SESSION_TOKEN_VALIDITY_DAYS),
@@ -132,7 +147,7 @@ pub async fn run_login_flow(force_reauth: bool) -> Result<()> {
                     None,
                 )?;
                 print_status(OutputStatus::Ok, "AUTHENTICATION COMPLETE");
-                println!();
+                outln!();
                 print_field(
                     "ACTION",
                     format!(
@@ -140,27 +155,28 @@ pub async fn run_login_flow(force_reauth: bool) -> Result<()> {
                         "hooklistener listen <endpoint-slug>".bold()
                     ),
                 );
-                println!();
+                outln!();
                 return Ok(());
             }
-            Ok(None) => {
-                if let Some(remaining) = device_flow.time_remaining()
-                    && remaining == ChronoDuration::zero()
-                {
-                    execute!(stdout, MoveToColumn(0), Clear(ClearType::CurrentLine))?;
-                    return Err(anyhow!(
-                        "Device code expired before authorization completed. Please run `hooklistener login` again."
-                    ));
-                }
-            }
+            Ok(None) => {}
             Err(err) => {
-                execute!(stdout, MoveToColumn(0), Clear(ClearType::CurrentLine))?;
+                if interactive {
+                    execute!(stdout, MoveToColumn(0), Clear(ClearType::CurrentLine))?;
+                }
                 return Err(anyhow!("Authentication failed: {}", err));
             }
         }
 
         let poll_delay = device_flow.time_until_next_poll();
         if poll_delay.is_zero() {
+            continue;
+        }
+        if !interactive {
+            let remaining = device_flow
+                .time_remaining()
+                .and_then(|r| r.to_std().ok())
+                .unwrap_or(poll_delay);
+            sleep(poll_delay.min(remaining)).await;
             continue;
         }
         let next_poll = tokio::time::sleep(poll_delay);
@@ -172,7 +188,9 @@ pub async fn run_login_flow(force_reauth: bool) -> Result<()> {
                 .time_remaining()
                 .is_some_and(|remaining| remaining == ChronoDuration::zero())
             {
-                execute!(stdout, MoveToColumn(0), Clear(ClearType::CurrentLine))?;
+                if interactive {
+                    execute!(stdout, MoveToColumn(0), Clear(ClearType::CurrentLine))?;
+                }
                 return Err(anyhow!(
                     "Device code expired before authorization completed. Please run `hooklistener login` again."
                 ));
@@ -194,8 +212,10 @@ pub async fn run_login_flow(force_reauth: bool) -> Result<()> {
                 format!("  {spinner} Waiting for approval...")
             };
 
-            execute!(stdout, MoveToColumn(0), Clear(ClearType::CurrentLine))?;
-            print!("{status}");
+            if interactive {
+                execute!(stdout, MoveToColumn(0), Clear(ClearType::CurrentLine))?;
+            }
+            write!(stdout, "{status}")?;
             stdout.flush()?;
 
             tokio::select! {

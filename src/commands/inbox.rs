@@ -1,10 +1,10 @@
 //! `inbox` commands: email inboxes and the emails they capture, so CI and
 //! agents can read a signup code or magic link without curl or jq.
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use chrono::Utc;
 use clap::{Args, Subcommand};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::api::{self, ApiClient, EmailFilters};
 use crate::cli::{format_duration, parse_duration_within};
@@ -101,13 +101,13 @@ pub enum InboxAction {
         /// Match emails received after this: an RFC 3339 time, an email ID, or a duration ago such as 90s or 5m [default: now]
         #[arg(long, value_name = "WHEN")]
         since: Option<String>,
-        /// Maximum wait, such as 90, 5m, or 1h (up to 1h) [default: 2m]
+        /// Wait up to 1h. Use 0 for one check, 500ms for half a second, or 5m for five minutes [default: 2m]
         #[arg(long, value_name = "DURATION", value_parser = parse_duration_within(Duration::ZERO, MAX_EMAIL_WAIT))]
         timeout: Option<Duration>,
-        /// Print only the one-time code
+        /// Print only the raw one-time code. Omit --json
         #[arg(long, conflicts_with = "link")]
         code: bool,
-        /// Print only the verification or magic link
+        /// Print only the raw verification or magic link. Omit --json
         #[arg(long)]
         link: bool,
         /// Organization ID (overrides the configured default)
@@ -145,8 +145,6 @@ impl EmailFilterArgs {
 
 const DEFAULT_EMAIL_WAIT: Duration = Duration::from_secs(120);
 const MAX_EMAIL_WAIT: Duration = Duration::from_secs(60 * 60);
-/// The server holds one wait call for at most a minute.
-const MAX_SERVER_WAIT_SECONDS: u64 = 60;
 
 pub async fn execute(action: InboxAction, json: bool) -> Result<()> {
     match action {
@@ -160,7 +158,7 @@ pub async fn execute(action: InboxAction, json: bool) -> Result<()> {
                 }))?;
             } else {
                 print_status(OutputStatus::Ok, "INBOX CREATED");
-                println!();
+                outln!();
                 print_fields(&inbox_detail_fields(&inbox));
                 print_field("ORGANIZATION", inline(&organization_id));
                 print_field(
@@ -249,11 +247,11 @@ pub async fn execute(action: InboxAction, json: bool) -> Result<()> {
             if let Some(value) = value
                 && json
             {
-                bail!(
-                    "inbox wait {flag} does not support --json: it prints only that value. Drop --json, or drop {flag} and read email.{field} from the JSON.",
+                return Err(crate::errors::UnsupportedOutput(format!(
+                    "inbox wait {flag} prints one value. Drop --json, or drop {flag} and read email.{field} from the JSON.",
                     flag = value.flag(),
                     field = value.field()
-                );
+                )).into());
             }
             // Noted before signing in and finding the inbox, so an email sent
             // meanwhile still matches.
@@ -278,7 +276,7 @@ pub async fn execute(action: InboxAction, json: bool) -> Result<()> {
                     "email": email
                 }))?;
             } else if let Some(value) = value {
-                println!("{}", email_value(&email, value, &inbox)?);
+                outln!("{}", email_value(&email, value, &inbox)?);
             } else {
                 print_status_block(
                     OutputStatus::Ok,
@@ -383,24 +381,10 @@ pub async fn wait_for_email(
     filters: &EmailFilters,
     timeout: Duration,
 ) -> Result<Option<api::InboxEmail>> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let seconds = deadline
-            .saturating_duration_since(Instant::now())
-            .as_secs()
-            .min(MAX_SERVER_WAIT_SECONDS);
-
-        if let Some(email) = client
-            .wait_for_inbox_email(inbox_id, filters, seconds)
-            .await?
-        {
-            return Ok(Some(email));
-        }
-
-        if deadline.saturating_duration_since(Instant::now()) < Duration::from_secs(1) {
-            return Ok(None);
-        }
-    }
+    super::wait_until(timeout, |seconds| {
+        client.wait_for_inbox_email(inbox_id, filters, seconds)
+    })
+    .await
 }
 
 /// The code or link `inbox wait` prints alone, made terminal-safe, or the
@@ -506,15 +490,8 @@ pub(crate) fn email_detail_fields(email: &api::InboxEmail) -> Vec<OutputField> {
 
 fn print_email_detail(email: &api::InboxEmail) {
     print_fields(&email_detail_fields(email));
-    println!();
+    outln!();
     print_body_section("Text:", email.text.as_deref());
-}
-
-/// IDs are what other commands take, so they stay on one line to copy.
-fn keep_ids_whole(table: &mut comfy_table::Table) {
-    if let Some(column) = table.column_mut(0) {
-        column.set_constraint(comfy_table::ColumnConstraint::ContentWidth);
-    }
 }
 
 pub fn print_inboxes(inboxes: &[api::EmailInbox]) {
@@ -538,8 +515,7 @@ pub fn print_inboxes(inboxes: &[api::EmailInbox]) {
             inline(&inbox.name),
         ]);
     }
-    keep_ids_whole(&mut table);
-    println!("{table}");
+    outln!("{table}");
 }
 
 pub fn print_inbox_emails(response: &api::InboxEmailsResponse) {
@@ -560,8 +536,7 @@ pub fn print_inbox_emails(response: &api::InboxEmailsResponse) {
             inline(value_or_dash(email.subject.as_deref())),
         ]);
     }
-    keep_ids_whole(&mut table);
-    println!("{table}");
+    outln!("{table}");
     print_pagination(&response.pagination);
 }
 

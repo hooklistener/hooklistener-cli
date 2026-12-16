@@ -1164,7 +1164,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hooklistener-cli"
-version = "1.14.1"
+version = "1.15.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1180,6 +1180,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "insta",
+ "memchr",
  "mockito",
  "ratatui",
  "reqwest",
@@ -1187,6 +1188,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "strsim",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -1194,6 +1196,8 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "unicode-segmentation",
+ "unicode-width",
  "uuid",
  "windows-sys 0.61.2",
  "zstd",

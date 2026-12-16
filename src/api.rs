@@ -2147,57 +2147,18 @@ impl ApiClient {
         original_request: &WebhookRequest,
         target_url: &str,
     ) -> Result<ForwardResponse> {
+        let body = original_request.replay_body()?;
+        let method = reqwest::Method::from_bytes(original_request.method.as_bytes())?;
         let start_time = Instant::now();
         let target = TargetPolicy::resolve(target_url, false, false).await?;
         let replay_client = target.http_client_with_timeout(REPLAY_REQUEST_TIMEOUT)?;
-
-        // Build the forwarding request
-        let method = match original_request.method.as_str() {
-            "GET" => reqwest::Method::GET,
-            "POST" => reqwest::Method::POST,
-            "PUT" => reqwest::Method::PUT,
-            "DELETE" => reqwest::Method::DELETE,
-            "PATCH" => reqwest::Method::PATCH,
-            "HEAD" => reqwest::Method::HEAD,
-            "OPTIONS" => reqwest::Method::OPTIONS,
-            _ => reqwest::Method::GET,
-        };
-
-        // Keep the caller's target path while adding the captured request's query.
-        let mut url = target.request_url("", None)?;
-        if !original_request.query_params.is_empty() {
-            for (key, value) in &original_request.query_params {
-                url.query_pairs_mut().append_pair(key, &value.to_string());
-            }
-        }
-
+        let url = original_request.with_query(target.request_url("", None)?);
         let mut request_builder = replay_client.request(method, url);
-
-        // Add headers, excluding host-related ones and sender-supplied proxy headers.
-        for (key, value) in &original_request.headers {
-            let key_lower = key.to_lowercase();
-            if !key_lower.starts_with("host")
-                && !key_lower.starts_with("x-forwarded")
-                && !key_lower.starts_with("cf-")
-                && key_lower != "content-length"
-                && !crate::tunnel::is_untrusted_proxy_header(key)
-            {
-                request_builder = request_builder.header(key, value);
-            }
+        for (key, value) in original_request.replay_headers() {
+            request_builder = request_builder.header(key, value);
         }
-
-        // Add body if present (for POST, PUT, PATCH requests)
-        // Use full body if available, otherwise fall back to preview
-        let body_content = original_request
-            .body
-            .as_ref()
-            .or(original_request.body_preview.as_ref());
-        if let Some(body) = body_content
-            && !body.is_empty()
-            && original_request.method != "GET"
-            && original_request.method != "HEAD"
-        {
-            request_builder = request_builder.body(body.clone());
+        if !body.is_empty() {
+            request_builder = request_builder.body(body.to_owned());
         }
 
         // Execute the request
@@ -2225,7 +2186,7 @@ impl ApiClient {
                 let duration = start_time.elapsed();
 
                 Ok(ForwardResponse {
-                    success: true,
+                    success: (200..300).contains(&status_code),
                     status_code: Some(status_code),
                     headers: response_headers,
                     body,
@@ -2691,6 +2652,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manual_forward_refuses_partial_bodies_and_sends_a_complete_delete() {
+        let mut server = mockito::Server::new_async().await;
+        let expected = server
+            .mock("DELETE", "/orders/1000")
+            .match_query(mockito::Matcher::Exact("a=north+wind&z=%26".into()))
+            .match_body("保留")
+            .match_header("content-type", "text/plain")
+            .with_status(503)
+            .with_body("busy")
+            .expect(1)
+            .create_async()
+            .await;
+        let mut request = replay_test_request("DELETE");
+        request.content_length = 6;
+        request
+            .headers
+            .insert("content-type".into(), "text/plain".into());
+        request.query_params =
+            HashMap::from([("z".into(), "&".into()), ("a".into(), "north wind".into())]);
+        let client = ApiClient::for_forwarding().unwrap();
+        let target = format!("{}/orders/1000", server.url());
+        for (body, preview) in [(None, None), (None, Some("保留")), (Some("保"), None)] {
+            request.body = body.map(str::to_owned);
+            request.body_preview = preview.map(str::to_owned);
+            let error = client.forward_request(&request, &target).await.unwrap_err();
+            assert!(error.to_string().contains("Incomplete body"));
+        }
+        request.body = Some("保留".into());
+        let response = client.forward_request(&request, &target).await.unwrap();
+        assert!(!response.success);
+        assert_eq!(response.status_code, Some(503));
+        assert_eq!(response.body, "busy");
+        expected.assert_async().await;
+    }
+
+    #[tokio::test]
     async fn test_forward_request_success() {
         let mut server = mockito::Server::new_async().await;
         let mock = server
@@ -2889,7 +2886,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!((response.success, response.status_code), (true, Some(302)));
+        assert_eq!((response.success, response.status_code), (false, Some(302)));
         redirect.assert_async().await;
         unexpected.assert_async().await;
     }

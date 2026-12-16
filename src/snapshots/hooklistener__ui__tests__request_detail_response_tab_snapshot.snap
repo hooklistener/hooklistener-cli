@@ -3,29 +3,29 @@ source: src/ui.rs
 expression: snapshot
 ---
 
- ┌──────────────────────────────────────────────────────────────────────────────────────────────────────────┐
- │ Info │ Headers │ Body │ Response                                                                         │
- └──────────────────────────────────────────────────────────────────────────────────────────────────────────┘
- ┌ Response Status ─────────────────────────────────────────────────────────────────────────────────────────┐
- │STATUS    202                                                                                             │
- │Duration: 64ms                                                                                            │
- │                                                                                                          │
- └──────────────────────────────────────────────────────────────────────────────────────────────────────────┘
- ┌ Response Headers (3) ────────────────────────────────────────────────────────────────────────────────────┐
- │content-type                  application/json                                                            │
- │server                        local-test-rig                                                              │
- │x-request-id                  fwd_01hy8gm9vk4r8mwrq27z                                                    │
- │                                                                                                          │
- │                                                                                                          │
- │                                                                                                          │
- └──────────────────────────────────────────────────────────────────────────────────────────────────────────┘
- ┌ Response Body ───────────────────────────────────────────────────────────────────────────────────────────┐
- │{                                                                                                         │
- │  "accepted": true,                                                                                       │
- │  "attempt": 1,                                                                                           │
- │  "duration_ms": 64,                                                                                      │
- │  "queue": "webhook-forwarder"                                                                            │
- │}                                                                                                         │
- │                                                                                                          │
- └──────────────────────────────────────────────────────────────────────────────────────────────────────────┘
- Request  Tab Tabs | ↑↓ Scroll | / Find | F Forward | E Export | B Back | Q Quit               API connected
+  POST /webhooks/github/push                                                                    202 Accepted
+  req-visual-0001abcdef  13:40:26 UTC                                                                  64 ms
+
+   Info    Headers    Body   ▸Response                                                            Replay off
+
+  Response Headers (3)
+  content-type                  application/json
+  server                        local-test-rig
+  x-request-id                  fwd_01hy8gm9vk4r8mwrq27z
+
+  Response body · Preview
+  {
+    "accepted": true,
+    "attempt": 1,
+    "duration_ms": 64,
+    "queue": "webhook-forwarder"
+  }
+
+
+
+
+
+
+
+
+ ←→ Tabs | ↑↓ Scroll | / Find | F Forward | E Export | B Back | ? Help | Q Quit                     Signed in

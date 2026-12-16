@@ -3,17 +3,17 @@ source: src/ui.rs
 expression: snapshot
 ---
 
- ┌──────────────────────────────────────────────────────────────────────────────────────┐
- │                                ⠸ Forwarding request...                               │
- │                                                                                      │
- │                                                                                      │
- │                                                                                      │
- │                                                                                      │
- │                                                                                      │
- │                                                                                      │
- │                                                                                      │
- │                                                                                      │
- │                                                                                      │
- │                                                                                      │
- └──────────────────────────────────────────────────────────────────────────────────────┘
- ⠸ Forwarding  Please wait                                                 API connected
+
+
+
+
+                          ┌ Sending ──────────────────────────┐
+                          │ ⠸ Forwarding request…             │
+                          │                                   │
+                          │Leaving cannot undo a delivery.    │
+                          └───────────────────────────────────┘
+
+
+
+
+ Q Quit · Delivery may complete                                                 Signed in

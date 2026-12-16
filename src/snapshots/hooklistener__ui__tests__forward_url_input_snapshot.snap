@@ -1,24 +1,23 @@
 ---
 source: src/ui.rs
-assertion_line: 3300
 expression: snapshot
 ---
 
- ┌ Request to Forward ──────────────────────────────────────────────────────────────────┐
- │Forwarding Request: POST from Tunnel                                                  │
- │                                                                                      │
- │                                                                                      │
- └──────────────────────────────────────────────────────────────────────────────────────┘
- ┌ Enter Target URL ────────────────────────────────────────────────────────────────────┐
- │http://localhost:8080/github▎                                                         │
- └──────────────────────────────────────────────────────────────────────────────────────┘
-                                 [OK] Target URL is ready.
+  Forward                                                          req-visual-0001abcdef
+  POST /webhooks/github/push?installation_id=…ivery=1c07ce58-51df-11f1-902c-ae6ef7f4b5d5
 
-                               Enter: Forward | Esc: Cancel
-                         Example: https://your-server.com/webhook
+
+  Destination URL
+  http://localhost:8080/github▎
+
+  URL format OK. DNS and loopback checked on send.
 
 
 
 
 
- Forward  Enter Send | Esc Cancel                                          API connected
+
+
+
+
+ Enter Send | Esc Cancel | Ctrl+C Quit                                          Signed in
