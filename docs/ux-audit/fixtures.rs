@@ -355,7 +355,7 @@ mod ux_audit {
                 a.tunnel_connected = false;
                 a.tunnel_error =
                     worst.then(|| "Reconnecting (attempt 12/20)... next retry in 30s".into());
-                a.available_update = Some("1.15.0".into());
+                a.available_update = Some("9.99.9".into());
                 save("Connection", &a);
                 let mut a = fixture(n, false);
                 a.set_viewport(w, h);
