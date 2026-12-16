@@ -24,6 +24,7 @@ mod syntax;
 mod target_policy;
 mod text;
 mod theme;
+mod timestamps;
 mod tui;
 mod tunnel;
 mod tunnel_v3;

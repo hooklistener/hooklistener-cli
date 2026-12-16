@@ -342,10 +342,11 @@ impl TunnelClient {
                 if let Some(request_data) = msg.payload.get("request") {
                     match serde_json::from_value::<TunnelWebhookRequest>(request_data.clone()) {
                         Ok(request) => {
-                            // Convert to model WebhookRequest for UI
+                            // Both fields describe the same capture, even across a second boundary.
+                            let captured_at = time::UtcDateTime::now();
                             let model_request = crate::models::WebhookRequest {
                                 id: request.id.clone(),
-                                timestamp: chrono::Utc::now().timestamp(),
+                                timestamp: captured_at.unix_timestamp(),
                                 remote_addr: "Tunnel".to_string(),
                                 headers: request
                                     .headers
@@ -365,7 +366,7 @@ impl TunnelClient {
                                     .iter()
                                     .map(|(k, v)| (k.clone(), json_value_to_string(v)))
                                     .collect(),
-                                created_at: chrono::Utc::now().to_rfc3339(),
+                                created_at: crate::timestamps::rfc3339(captured_at),
                                 body_preview: None,
                                 body: request.body.clone(),
                             };

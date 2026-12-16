@@ -1,6 +1,6 @@
 //! Machine-readable receipts and resource URIs for `--json` output.
 
-use chrono::Utc;
+use time::UtcDateTime;
 
 use crate::api;
 use crate::tunnel::TunnelEvent;
@@ -60,7 +60,7 @@ pub fn forward_poll_argv<'a>(forward_id: &'a str, org: &'a str) -> [&'a str; 6] 
 }
 
 pub fn emitted_at() -> String {
-    Utc::now().to_rfc3339()
+    crate::timestamps::rfc3339(UtcDateTime::now())
 }
 
 pub fn command_event_receipt(

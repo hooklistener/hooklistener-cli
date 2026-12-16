@@ -950,9 +950,7 @@ pub async fn run_anonymous_tunnel_activation(
         app.tunnel_org_id = None;
         app.guest_named = created.stable_name;
         app.guest_route_id = uuid::Uuid::parse_str(&created.id).ok();
-        app.guest_expires_at = chrono::DateTime::parse_from_rfc3339(&created.expires_at)
-            .ok()
-            .map(|t| t.to_utc());
+        app.guest_expires_at = crate::timestamps::parse(&created.expires_at);
         app.tunnel_requested_slug = Some(created.slug.clone());
 
         let (event_tx, event_rx) = mpsc::channel(tunnel::PRESENTATION_QUEUE_CAPACITY);

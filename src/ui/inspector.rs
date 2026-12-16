@@ -1,6 +1,7 @@
 //! The side pane borrows the visible request. Only D builds a searchable
 //! document with a snapshot that can outlive the history.
 use super::*;
+use crate::timestamps;
 use std::collections::HashMap;
 
 pub(super) fn tabs(frame: &mut Frame, line: Rect, active: usize, tunnel: bool) {
@@ -61,7 +62,7 @@ pub(super) fn draw(
     let method = middle(&r.method, 10);
     let path = history::path_label(&r.path, &r.query_string, width - method.width() - 1);
     put(frame, row(pane, 3), 0, &format!("{method} {path}"), BOLD);
-    let stamp = format!("{} UTC", r.captured_at.format("%H:%M:%S"));
+    let stamp = format!("{} UTC", timestamps::clock(r.captured_at));
     put(
         frame,
         row(pane, 4),
@@ -335,14 +336,14 @@ pub(super) fn detail(frame: &mut Frame, app: &App, area: Rect) {
         if tabs_at >= 3 {
             let id = middle(&r.id, width.saturating_sub(duration.len() + 2));
             put(frame, row(area, 1), 0, &id, DIM);
-            if let Ok(date) = chrono::DateTime::parse_from_rfc3339(&r.created_at)
+            if let Some(date) = timestamps::parse(&r.created_at)
                 && id.width() + 16 + duration.len() <= width
             {
                 put(
                     frame,
                     row(area, 1),
                     id.width() + 2,
-                    &date.to_utc().format("%H:%M:%S UTC").to_string(),
+                    &format!("{} UTC", timestamps::clock(date)),
                     DIM,
                 );
             }

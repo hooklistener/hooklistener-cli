@@ -72,7 +72,7 @@ fn header(frame: &mut Frame, app: &App, area: Rect, listen: bool) {
     let mode = if listen {
         String::new()
     } else if let Some(expiry) = app.guest_expires_at {
-        let remaining = (expiry - chrono::Utc::now()).num_seconds().max(0);
+        let remaining = (expiry - time::UtcDateTime::now()).whole_seconds().max(0);
         if remaining == 0 {
             "guest expired".to_owned()
         } else {

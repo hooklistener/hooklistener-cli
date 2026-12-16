@@ -2,9 +2,9 @@
 //! agents can read a signup code or magic link without curl or jq.
 
 use anyhow::{Result, anyhow};
-use chrono::Utc;
 use clap::{Args, Subcommand};
 use std::time::Duration;
+use time::UtcDateTime;
 
 use crate::api::{self, ApiClient, EmailFilters};
 use crate::cli::{format_duration, parse_duration_within};
@@ -194,7 +194,7 @@ pub async fn execute(action: InboxAction, json: bool) -> Result<()> {
         } => {
             let since = since
                 .as_deref()
-                .map(|since| resolve_since(Some(since), Utc::now()))
+                .map(|since| resolve_since(Some(since), UtcDateTime::now()))
                 .transpose()?;
             let (client, organization_id) = connect(org).await?;
             let target = resolve_inbox(&client, &inbox).await?;
@@ -255,7 +255,7 @@ pub async fn execute(action: InboxAction, json: bool) -> Result<()> {
             }
             // Noted before signing in and finding the inbox, so an email sent
             // meanwhile still matches.
-            let since = resolve_since(since.as_deref(), Utc::now())?;
+            let since = resolve_since(since.as_deref(), UtcDateTime::now())?;
             let timeout = timeout.unwrap_or(DEFAULT_EMAIL_WAIT);
             let (client, organization_id) = connect(org).await?;
             let target = resolve_inbox(&client, &inbox).await?;

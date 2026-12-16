@@ -1,15 +1,36 @@
 use anyhow::Result;
-use chrono::Utc;
 use std::cmp::Reverse;
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use time::UtcDateTime;
 use tracing::{info, warn};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::{
-    EnvFilter, Registry, fmt::time::ChronoUtc, layer::SubscriberExt, util::SubscriberInitExt,
+    EnvFilter, Registry,
+    fmt::{format::Writer, time::FormatTime},
+    layer::SubscriberExt,
+    util::SubscriberInitExt,
 };
 use uuid::Uuid;
+
+struct LogTime;
+
+impl FormatTime for LogTime {
+    fn format_time(&self, writer: &mut Writer<'_>) -> fmt::Result {
+        writer.write_str(&crate::timestamps::rfc3339(UtcDateTime::now()))
+    }
+}
+
+fn filename_timestamp(at: UtcDateTime) -> String {
+    let (year, month, day) = at.to_calendar_date();
+    let (hour, minute, second) = at.as_hms();
+    format!(
+        "{year:04}{:02}{day:02}-{hour:02}{minute:02}{second:02}",
+        u8::from(month)
+    )
+}
 
 pub struct LogConfig {
     pub level: String,
@@ -52,7 +73,7 @@ impl Logger {
 
         let log_file_path = config.directory.join(format!(
             "hooklistener-{}-{session_id}.log",
-            Utc::now().format("%Y%m%d-%H%M%S"),
+            filename_timestamp(UtcDateTime::now()),
         ));
 
         // Supplying the already-opened file prevents tracing-appender from creating it
@@ -70,7 +91,7 @@ impl Logger {
         if config.output_to_stdout {
             let stdout_layer = tracing_subscriber::fmt::layer()
                 .with_writer(std::io::stdout)
-                .with_timer(ChronoUtc::rfc_3339())
+                .with_timer(LogTime)
                 .with_target(true)
                 .with_thread_ids(true)
                 .with_line_number(true)
@@ -78,7 +99,7 @@ impl Logger {
 
             let file_layer = tracing_subscriber::fmt::layer()
                 .with_writer(non_blocking)
-                .with_timer(ChronoUtc::rfc_3339())
+                .with_timer(LogTime)
                 .with_target(true)
                 .with_thread_ids(true)
                 .with_line_number(true)
@@ -89,7 +110,7 @@ impl Logger {
         } else {
             let file_layer = tracing_subscriber::fmt::layer()
                 .with_writer(non_blocking)
-                .with_timer(ChronoUtc::rfc_3339())
+                .with_timer(LogTime)
                 .with_target(true)
                 .with_thread_ids(true)
                 .with_line_number(true)
@@ -291,7 +312,7 @@ impl Logger {
         for _ in 0..MAX_ATTEMPTS {
             let bundle_dir = bundle_path.join(format!(
                 "hooklistener-diagnostics-{}-{}",
-                Utc::now().format("%Y%m%d-%H%M%S"),
+                filename_timestamp(UtcDateTime::now()),
                 Uuid::new_v4()
             ));
             match Self::create_private_directory(&bundle_dir) {
@@ -523,7 +544,7 @@ impl Logger {
     fn collect_system_info(&self) -> serde_json::Value {
         serde_json::json!({
             "session_id": self.session_id,
-            "timestamp": Utc::now().to_rfc3339(),
+            "timestamp": crate::timestamps::rfc3339(UtcDateTime::now()),
             "version": env!("CARGO_PKG_VERSION"),
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
@@ -608,6 +629,22 @@ macro_rules! log_performance {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn log_and_diagnostic_filenames_use_fixed_width_utc() {
+        let at = crate::timestamps::parse("2026-04-03T02:01:05.987+01:00").unwrap();
+        assert_eq!(filename_timestamp(at), "20260403-010105");
+    }
+
+    #[test]
+    fn tracing_uses_the_same_utc_format_as_receipts() {
+        let mut timestamp = String::new();
+        LogTime
+            .format_time(&mut Writer::new(&mut timestamp))
+            .unwrap();
+        let at = crate::timestamps::parse(&timestamp).unwrap();
+        assert_eq!(timestamp, crate::timestamps::rfc3339(at));
+    }
 
     #[test]
     fn create_sanitized_config_removes_tokens_and_redacts_expiry_values() {

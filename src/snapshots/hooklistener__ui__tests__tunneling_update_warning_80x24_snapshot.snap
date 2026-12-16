@@ -24,5 +24,5 @@ expression: snapshot
 
   Source  198.51.100.11                                             Avg 467 ms
   Total 5  2xx 2  3xx 0  4xx 1  5xx 1  Net errors 0      4 / 5   Follow Paused
-  [WARN] UPDATE AVAILABLE   1.15.0 → 9.9.9   Run `hooklistener update`
+  [WARN] UPDATE AVAILABLE   1.15.1 → 9.9.9   Run `hooklistener update`
   ↑↓ Move  Enter Expand  D details  A Menu  / Filter  ? Help  Q Quit

@@ -1,7 +1,6 @@
 //! `login` and `logout` commands: the device-code sign-in flow.
 
 use anyhow::{Result, anyhow};
-use chrono::{Duration as ChronoDuration, Utc};
 use crossterm::{
     cursor::MoveToColumn,
     execute,
@@ -9,6 +8,7 @@ use crossterm::{
 };
 use std::io::{self, IsTerminal, Write};
 use std::time::Duration;
+use time::UtcDateTime;
 use tokio::time::sleep;
 
 use crate::credentials::{save_login_tokens, token_expiry_from_now};
@@ -117,7 +117,7 @@ pub async fn run_login_flow(force_reauth: bool, copy: bool) -> Result<()> {
     let mut stdout = io::stdout();
 
     loop {
-        if device_flow.time_remaining() == Some(ChronoDuration::zero()) {
+        if device_flow.time_remaining() == Some(Duration::ZERO) {
             if interactive {
                 execute!(stdout, MoveToColumn(0), Clear(ClearType::CurrentLine))?;
             }
@@ -132,7 +132,7 @@ pub async fn run_login_flow(force_reauth: bool, copy: bool) -> Result<()> {
                 }
                 let access_expires_at = match token_response.expires_in {
                     Some(secs) => token_expiry_from_now(secs)?,
-                    None => Utc::now() + ChronoDuration::days(SESSION_TOKEN_VALIDITY_DAYS),
+                    None => UtcDateTime::now() + time::Duration::days(SESSION_TOKEN_VALIDITY_DAYS),
                 };
                 let refresh_expires_at = token_response
                     .refresh_expires_in
@@ -172,10 +172,7 @@ pub async fn run_login_flow(force_reauth: bool, copy: bool) -> Result<()> {
             continue;
         }
         if !interactive {
-            let remaining = device_flow
-                .time_remaining()
-                .and_then(|r| r.to_std().ok())
-                .unwrap_or(poll_delay);
+            let remaining = device_flow.time_remaining().unwrap_or(poll_delay);
             sleep(poll_delay.min(remaining)).await;
             continue;
         }
@@ -184,10 +181,7 @@ pub async fn run_login_flow(force_reauth: bool, copy: bool) -> Result<()> {
 
         // Animate spinner until the server-authorized next poll.
         loop {
-            if device_flow
-                .time_remaining()
-                .is_some_and(|remaining| remaining == ChronoDuration::zero())
-            {
+            if device_flow.time_remaining() == Some(Duration::ZERO) {
                 if interactive {
                     execute!(stdout, MoveToColumn(0), Clear(ClearType::CurrentLine))?;
                 }
@@ -200,8 +194,8 @@ pub async fn run_login_flow(force_reauth: bool, copy: bool) -> Result<()> {
             spinner_idx = (spinner_idx + 1) % spinner_chars.len();
 
             let status = if let Some(remaining) = device_flow.time_remaining() {
-                let minutes = remaining.num_minutes();
-                let seconds = remaining.num_seconds() % 60;
+                let minutes = remaining.as_secs() / 60;
+                let seconds = remaining.as_secs() % 60;
                 let timer = if minutes > 0 {
                     format!("{minutes}m {seconds:02}s")
                 } else {

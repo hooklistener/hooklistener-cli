@@ -2,8 +2,7 @@
 //! Run with: cargo test audit_findings
 use super::*;
 use crate::credentials::*;
-use chrono::Duration as ChronoDuration;
-use chrono::Utc;
+use time::UtcDateTime;
 
 fn mock_refresh(server: &mut mockito::ServerGuard, body: &str) -> mockito::Mock {
     server
@@ -17,9 +16,9 @@ fn mock_refresh(server: &mut mockito::ServerGuard, body: &str) -> mockito::Mock 
 fn config_with_refresh_token() -> config::Config {
     config::Config {
         access_token: Some("old-access".to_string()),
-        token_expires_at: Some(Utc::now() - ChronoDuration::minutes(1)),
+        token_expires_at: Some(UtcDateTime::now() - time::Duration::minutes(1)),
         refresh_token: Some("refresh-1".to_string()),
-        refresh_token_expires_at: Some(Utc::now() + ChronoDuration::days(1)),
+        refresh_token_expires_at: Some(UtcDateTime::now() + time::Duration::days(1)),
         selected_organization_id: Some("org-a".to_string()),
         ..config::Config::default()
     }
@@ -50,9 +49,9 @@ async fn token_refresh_preserves_config_changes_made_by_other_processes() {
     other_process.selected_organization_id = Some("org-b".to_string());
     other_process.set_tokens(
         "relogin-access".to_string(),
-        Utc::now() + ChronoDuration::hours(1),
+        UtcDateTime::now() + time::Duration::hours(1),
         Some("refresh-2".to_string()),
-        Some(Utc::now() + ChronoDuration::days(30)),
+        Some(UtcDateTime::now() + time::Duration::days(30)),
     );
     other_process.save_to(&path).unwrap();
 
@@ -93,9 +92,9 @@ fn login_preserves_config_changes_made_by_other_processes() {
     save_login_tokens(
         &loaded,
         "new-access".to_string(),
-        Utc::now() + ChronoDuration::hours(1),
+        UtcDateTime::now() + time::Duration::hours(1),
         Some("new-refresh".to_string()),
-        Some(Utc::now() + ChronoDuration::days(30)),
+        Some(UtcDateTime::now() + time::Duration::days(30)),
         Some(&path),
     )
     .unwrap();
@@ -119,7 +118,7 @@ fn login_saves_tokens_when_config_file_was_removed() {
     save_login_tokens(
         &loaded,
         "new-access".to_string(),
-        Utc::now() + ChronoDuration::hours(1),
+        UtcDateTime::now() + time::Duration::hours(1),
         None,
         None,
         Some(&path),

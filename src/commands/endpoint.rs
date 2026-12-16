@@ -1,11 +1,11 @@
 //! `endpoint` commands: debug endpoints, captured requests, and forwards.
 
 use anyhow::{Result, anyhow, bail};
-use chrono::{DateTime, SecondsFormat, Utc};
 use clap::Subcommand;
 use reqwest::Url;
 use std::ops::ControlFlow;
 use std::time::Duration;
+use time::UtcDateTime;
 
 use crate::api::{ApiClient, RequestWaitFilters};
 use crate::cli::{
@@ -353,7 +353,7 @@ pub async fn execute(action: EndpointAction, json: bool, yes: bool) -> Result<Co
             org,
         } => {
             let filters = RequestWaitFilters {
-                since: Some(resolve_since(since.as_deref(), Utc::now())?),
+                since: Some(resolve_since(since.as_deref(), UtcDateTime::now())?),
                 method: method.map(|method| method.as_uppercase().to_string()),
                 path,
                 event_type,
@@ -492,19 +492,19 @@ const MAX_REQUEST_WAIT: Duration = Duration::from_secs(60 * 60);
 /// `--since` as the server takes it: a duration becomes the time that long
 /// ago, and an RFC 3339 time or a request ID goes as it is. Without it, the
 /// time the command started.
-pub fn resolve_since(raw: Option<&str>, now: DateTime<Utc>) -> Result<String> {
+pub fn resolve_since(raw: Option<&str>, now: UtcDateTime) -> Result<String> {
     let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
-        return Ok(now.to_rfc3339_opts(SecondsFormat::Millis, true));
+        return Ok(crate::timestamps::rfc3339_millis(now));
     };
-
-    match parse_duration(raw) {
-        Ok(ago) => chrono::Duration::from_std(ago)
-            .ok()
-            .and_then(|ago| now.checked_sub_signed(ago))
-            .map(|since| since.to_rfc3339_opts(SecondsFormat::Millis, true))
-            .ok_or_else(|| anyhow!("--since {raw} is too far back.")),
-        Err(_) => Ok(raw.to_string()),
-    }
+    let Ok(ago) = parse_duration(raw) else {
+        return Ok(raw.to_owned());
+    };
+    time::Duration::try_from(ago)
+        .ok()
+        .and_then(|ago| now.checked_sub(ago))
+        .filter(|since| since.year() >= 0)
+        .map(crate::timestamps::rfc3339_millis)
+        .ok_or_else(|| anyhow!("--since {raw} is too far back."))
 }
 
 /// Splits repeatable NAME=VALUE flags at the first `=`.

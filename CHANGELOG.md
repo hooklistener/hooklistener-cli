@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.15.1 (2026-12-16)
+
+- Tunnel events now use one clock reading for the Unix timestamp and the displayed capture time, so they agree across second boundaries.
+- The CLI uses `time` throughout, removing `chrono` and seven lockfile entries in total. Saved credentials, logs, JSON receipts and `--since` keep their timestamp formats. The CLI rejects timestamps whose UTC offset would put the year outside 0000–9999.
+- CI and release workflows now use Node 24 versions of the checkout, artifact and CodeQL actions.
+
 ## 1.15.0 (2026-12-15)
 
 ### Live inspection
